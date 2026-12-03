@@ -23,6 +23,7 @@ VRAM cleanup:
     unload() uses safe_cuda_cleanup() from whisperjav.utils.gpu_utils.
 """
 
+from contextlib import nullcontext
 import os
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -56,6 +57,7 @@ class AnimeWhisperGenerator:
         no_repeat_ngram_size: int = 0,
         max_new_tokens: int = 444,
         leading_silence_ms: int = 0,
+        batch_size: Optional[int] = None,
     ):
         """
         Store configuration for deferred model construction.
@@ -93,6 +95,7 @@ class AnimeWhisperGenerator:
             "no_repeat_ngram_size": no_repeat_ngram_size,
             "max_new_tokens": max_new_tokens,
             "leading_silence_ms": max(0, int(leading_silence_ms)),
+            "batch_size": batch_size,
         }
         self._processor = None
         self._model = None
@@ -270,6 +273,44 @@ class AnimeWhisperGenerator:
         max_length = getattr(getattr(self._model, "generation_config", None), "max_length", None)
         return int(max_length) - self.START_TOKENS if max_length else None
 
+    def _effective_batch_size(self) -> int:
+        configured = self._config.get("batch_size")
+        if configured is not None:
+            return max(1, int(configured))
+        # Micro-batching bs=2 pairs decoder work on GPU/ROCm without bloating encoder latency.
+        if isinstance(self._device, str) and self._device.startswith("cuda"):
+            return 2
+        return 1
+
+    def _sdpa_context(self, torch_module):
+        if not (isinstance(self._device, str) and self._device.startswith("cuda")):
+            return nullcontext()
+        attention_mod = getattr(getattr(torch_module, "nn", None), "attention", None)
+        if attention_mod is None or not hasattr(attention_mod, "sdpa_kernel"):
+            return nullcontext()
+        backend = attention_mod.SDPBackend
+        return attention_mod.sdpa_kernel(
+            [
+                backend.FLASH_ATTENTION,
+                backend.EFFICIENT_ATTENTION,
+                backend.MATH,
+            ]
+        )
+
+    def _build_gen_kwargs(self) -> dict[str, Any]:
+        cfg = self._config
+        gen_kwargs: dict[str, Any] = {
+            "language": "ja",
+            "task": "transcribe",
+            "do_sample": False,
+            "num_beams": 1,
+            "no_repeat_ngram_size": cfg["no_repeat_ngram_size"],
+        }
+        own = self._own_new_token_limit()
+        if own is None or cfg["max_new_tokens"] < own:
+            gen_kwargs["max_new_tokens"] = cfg["max_new_tokens"]
+        return gen_kwargs
+
     def generate(
         self,
         audio_path: Union[Path, np.ndarray],
@@ -329,18 +370,9 @@ class AnimeWhisperGenerator:
         # 548 VAD groups, docs/plans/review/2026-11-17-anime-whisper-ensemble-diagnosis.md section 3). So it is
         # passed only when it is smaller than the model's own limit. (Before 1.10.3 it was always passed, on the
         # belief that the model's default was 4096; anime-whisper's generation_config.json says 448.)
-        with torch.no_grad():
-            gen_kwargs = {
-                "input_features": input_features,
-                "language": "ja",
-                "task": "transcribe",
-                "do_sample": False,
-                "num_beams": 1,
-                "no_repeat_ngram_size": cfg["no_repeat_ngram_size"],
-            }
-            own = self._own_new_token_limit()
-            if own is None or cfg["max_new_tokens"] < own:
-                gen_kwargs["max_new_tokens"] = cfg["max_new_tokens"]
+        with torch.no_grad(), self._sdpa_context(torch):
+            gen_kwargs = self._build_gen_kwargs()
+            gen_kwargs["input_features"] = input_features
             generated_ids = self._model.generate(**gen_kwargs)
 
         # Decode tokens to text
@@ -362,6 +394,7 @@ class AnimeWhisperGenerator:
         audio_paths: list[Union[Path, np.ndarray]],
         language: str = "ja",
         contexts: Optional[list[str]] = None,
+        audio_durations: Optional[list[float]] = None,
         **kwargs: Any,
     ) -> list[TranscriptionResult]:
         """
@@ -370,17 +403,9 @@ class AnimeWhisperGenerator:
         Each entry may be a file path OR an in-memory numpy array (16kHz mono
         float32) — see generate().
 
-        Processes one file at a time (Whisper encoder takes fixed-size
-        mel spectrogram per utterance).  The VRAM lifecycle (load/unload)
-        is managed by the orchestrator, not per-call.
-
-        Args:
-            audio_paths: Paths to audio files (one per frame).
-            language: Language code (ignored — Japanese-only).
-            contexts: IGNORED (anime-whisper constraint).
-
-        Returns:
-            List of TranscriptionResults (one per audio file).
+        On CUDA/ROCm devices, pairs similar-duration clips into micro-batches
+        (default batch_size=2) with FLASH_ATTENTION SDPA preference to reduce
+        decoder launch overhead without altering greedy output.
         """
         if not self._loaded:
             raise RuntimeError(
@@ -388,17 +413,63 @@ class AnimeWhisperGenerator:
                 "Call load() first."
             )
 
-        results = []
-        for i, audio_path in enumerate(audio_paths):
-            logger.debug(
-                "[AnimeWhisperGenerator] Generating %d/%d: %s",
-                i + 1, len(audio_paths),
-                audio_path.name if isinstance(audio_path, Path) else "<in-memory array>",
-            )
-            result = self.generate(audio_path, language=language)
-            results.append(result)
+        n = len(audio_paths)
+        if n == 0:
+            return []
 
-        return results
+        batch_size = self._effective_batch_size()
+        if batch_size <= 1 or n == 1:
+            results = []
+            for i, audio_path in enumerate(audio_paths):
+                logger.debug(
+                    "[AnimeWhisperGenerator] Generating %d/%d: %s",
+                    i + 1, n,
+                    audio_path.name if isinstance(audio_path, Path) else "<in-memory array>",
+                )
+                results.append(self.generate(audio_path, language=language))
+            return results
+
+        import torch
+
+        if audio_durations is not None and len(audio_durations) == n:
+            order = sorted(range(n), key=lambda idx: audio_durations[idx])
+        else:
+            order = list(range(n))
+
+        results: list[Optional[TranscriptionResult]] = [None] * n
+        gen_base = self._build_gen_kwargs()
+
+        with torch.no_grad(), self._sdpa_context(torch):
+            for start in range(0, n, batch_size):
+                idxs = order[start : start + batch_size]
+                chunk = [audio_paths[i] for i in idxs]
+                waves = [self.with_leading_silence(self._load_audio(p)) for p in chunk]
+                inputs = self._processor(
+                    waves,
+                    sampling_rate=16000,
+                    return_tensors="pt",
+                )
+                input_features = inputs.input_features.to(
+                    device=self._device, dtype=self._dtype
+                )
+                generated_ids = self._model.generate(
+                    input_features=input_features,
+                    **gen_base,
+                )
+                texts = self._processor.batch_decode(
+                    generated_ids, skip_special_tokens=True
+                )
+                for idx, audio_path, text in zip(idxs, chunk, texts):
+                    results[idx] = TranscriptionResult(
+                        text=text.strip(),
+                        language="ja",
+                        metadata={
+                            "generator": "anime-whisper",
+                            "audio_path": str(audio_path) if isinstance(audio_path, Path) else "<in-memory>",
+                        },
+                    )
+
+        return [r for r in results if r is not None]
 
     def cleanup(self) -> None:
         """Final cleanup — unload if still loaded."""

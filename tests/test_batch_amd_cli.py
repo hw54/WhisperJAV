@@ -17,7 +17,7 @@ def test_configure_amd_rocm_environment_sets_required_values(tmp_path) -> None:
 
     expected_cache_path = cache_home / "whisperjav" / "migraphx"
     assert env["HSA_OVERRIDE_GFX_VERSION"] == "11.0.0"
-    assert env["AMD_SERIALIZE_KERNEL"] == "3"
+    assert env["AMD_SERIALIZE_KERNEL"] == "0"
     assert env["PYTHONFAULTHANDLER"] == "1"
     assert env["PATH"].split(":")[:2] == ["/opt/whisperjav/bin", "/usr/bin"]
     assert env["ORT_MIGRAPHX_MODEL_CACHE_PATH"] == str(expected_cache_path)
@@ -43,13 +43,13 @@ def test_configure_amd_rocm_environment_preserves_existing_kernel_serialization(
 ) -> None:
     env = {
         "PATH": "/usr/bin",
-        "AMD_SERIALIZE_KERNEL": "0",
+        "AMD_SERIALIZE_KERNEL": "3",
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
     }
 
     amd_cli.configure_amd_rocm_environment(env, python_bin=Path("/opt/whisperjav/bin"))
 
-    assert env["AMD_SERIALIZE_KERNEL"] == "0"
+    assert env["AMD_SERIALIZE_KERNEL"] == "3"
 
 
 def test_amd_batch_main_passes_one_directory_to_batch_cli(tmp_path, monkeypatch) -> None:
@@ -395,5 +395,5 @@ def test_reexecs_through_render_group_when_kfd_is_inaccessible(tmp_path, monkeyp
     assert "/opt/whisperjav/bin/python -m whisperjav.batch.amd_cli" in exc_info.value.exec_args[3]
     assert str(tmp_path) in exc_info.value.exec_args[3]
     assert exc_info.value.env["HSA_OVERRIDE_GFX_VERSION"] == "11.0.0"
-    assert exc_info.value.env["AMD_SERIALIZE_KERNEL"] == "3"
+    assert exc_info.value.env["AMD_SERIALIZE_KERNEL"] == "0"
     assert exc_info.value.env["WHISPERJAV_AMD_BATCH_SG"] == "1"

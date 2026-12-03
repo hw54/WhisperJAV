@@ -41,6 +41,10 @@ def test_asr_command_uses_recommended_anime_whisper_settings(tmp_path):
         "timestamp_mode": "vad_only",
         "assembly_cleaner": "passthrough",
         "stepdown": False,
+        "max_group_duration": 5.0,
+        "chunk_threshold": 0.5,
+        "max_speech_duration": 5.0,
+        "regroup_mode": "sentence_only",
     }
 
 

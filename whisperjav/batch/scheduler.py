@@ -576,13 +576,19 @@ class BatchScheduler:
         for attempt in range(self.options.asr_retries + 1):
             if attempt == 0:
                 _progress_message(self.progress, f"正在处理ASR：{item.video_path.name}")
-            result = self.runner.run(
-                command,
-                heartbeat=lambda elapsed: _progress_message(
+            retry_env = None
+            if attempt > 0 and _is_fatal_gpu_asr_error(last_error):
+                retry_env = dict(os.environ)
+                retry_env["AMD_SERIALIZE_KERNEL"] = "3"
+            run_kwargs: dict[str, object] = {
+                "heartbeat": lambda elapsed: _progress_message(
                     self.progress,
                     f"ASR仍在处理：{item.video_path.name}（已耗时 {_format_elapsed(elapsed)}）",
                 ),
-            )
+            }
+            if retry_env is not None:
+                run_kwargs["env"] = retry_env
+            result = self.runner.run(command, **run_kwargs)
             last_result = result
             if result.return_code != 0:
                 last_error = result.stderr_tail or "asr failed"

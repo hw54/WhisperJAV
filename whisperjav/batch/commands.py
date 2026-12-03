@@ -15,10 +15,20 @@ QWEN_PARAMS = {
     "timestamp_mode": "vad_only",
     "assembly_cleaner": "passthrough",
     "stepdown": False,
+    "max_group_duration": 5.0,
+    "chunk_threshold": 0.5,
+    "max_speech_duration": 5.0,
+    "regroup_mode": "sentence_only",
 }
 
 
-def build_asr_command(video_path: Path, options: BatchOptions) -> list[str]:
+def build_asr_command(
+    video_path: Path,
+    options: BatchOptions,
+    *,
+    output_dir: Path | str | None = None,
+) -> list[str]:
+    resolved_output_dir = str(output_dir) if output_dir is not None else "source"
     command = [
         sys.executable,
         "-u",
@@ -42,7 +52,7 @@ def build_asr_command(video_path: Path, options: BatchOptions) -> list[str]:
         "--merge-strategy",
         "pass1_primary",
         "--output-dir",
-        "source",
+        resolved_output_dir,
         "--subs-language",
         "native",
         "--language",
@@ -64,6 +74,7 @@ def build_translation_command(
     actresses: list[str] | tuple[str, ...] = (),
     movie_title: str | None = None,
     movie_plot: str | None = None,
+    output_path: Path | None = None,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -83,6 +94,8 @@ def build_translation_command(
         "--model",
         "deepseek-flash",
     ]
+    if output_path is not None:
+        command.extend(["-o", str(output_path)])
     actress_context = options.actress or ", ".join(actresses)
     if actress_context:
         command.extend(["--actress", actress_context])

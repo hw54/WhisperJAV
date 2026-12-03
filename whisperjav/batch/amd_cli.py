@@ -9,9 +9,16 @@ from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 
 from . import cli as batch_cli
+from .models import BatchOptions
+from .staging import (
+    DEFAULT_STAGE_TARGET_HOURS,
+    QuietWindow,
+    StagedQuietBatchRunner,
+    default_staging_dir,
+)
 
 AMD_GFX_OVERRIDE = "11.0.0"
-AMD_SERIALIZE_KERNEL = "3"
+AMD_SERIALIZE_KERNEL = "0"
 MIGRAPHX_MODEL_CACHE_ENV = "ORT_MIGRAPHX_MODEL_CACHE_PATH"
 MIGRAPHX_MODEL_CACHE_SUBDIR = Path("whisperjav") / "migraphx"
 AMD_DEFAULT_ASR_RETRIES = 2
@@ -53,6 +60,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--translation-queue-size", type=_positive_int)
     parser.add_argument("--max-consecutive-gpu-errors", type=_nonnegative_int)
+    parser.add_argument(
+        "--quiet-window",
+        type=str,
+        default=None,
+        help="Daily local quiet window HH:MM-HH:MM (e.g. 00:00-07:30) with zero NAS I/O via local NVMe staging.",
+    )
+    parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=None,
+        help="Local NVMe staging directory for sequential audio pull + offline crunch + burst writeback.",
+    )
+    parser.add_argument(
+        "--stage-target-hours",
+        type=float,
+        default=DEFAULT_STAGE_TARGET_HOURS,
+        help=f"Target video hours kept staged on local NVMe (default: {DEFAULT_STAGE_TARGET_HOURS}).",
+    )
     return parser.parse_args(argv)
 
 
@@ -64,8 +89,8 @@ def configure_amd_rocm_environment(
     bin_dir = python_bin or Path(sys.executable).resolve().parent
     _prepend_path(env, str(bin_dir))
     env["HSA_OVERRIDE_GFX_VERSION"] = AMD_GFX_OVERRIDE
-    # ROCm iGPU generation can otherwise fail intermittently during long
-    # anime-whisper runs with asynchronous HIP launch failures.
+    # PyTorch 2.11+rocm7.2 runs faster with async kernels (0); GPU-fatal retries
+    # automatically escalate to AMD_SERIALIZE_KERNEL=3 inside the scheduler.
     env.setdefault("AMD_SERIALIZE_KERNEL", AMD_SERIALIZE_KERNEL)
     env["PYTHONFAULTHANDLER"] = "1"
     cache_path = env.get(MIGRAPHX_MODEL_CACHE_ENV)
@@ -81,6 +106,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     reexec_with_render_group_if_needed(raw_argv, env=os.environ)
     args = parse_args(raw_argv)
     configure_amd_rocm_environment(os.environ)
+    if args.quiet_window is not None or args.staging_dir is not None:
+        quiet_window = QuietWindow.parse(args.quiet_window) if args.quiet_window else None
+        staging_dir = args.staging_dir or default_staging_dir(os.environ)
+        options = BatchOptions(
+            root=args.roots[0],
+            translate_workers=args.translate_workers,
+            translation_queue_size=(
+                args.translation_queue_size
+                or args.translate_workers + AMD_TRANSLATION_QUEUE_AHEAD
+            ),
+            asr_retries=args.asr_retries,
+            asr_mode=args.asr_mode,
+            asr_cpu_workers=args.asr_cpu_workers,
+            translation_retries=2,
+            max_video_minutes=(
+                float(args.max_video_minutes)
+                if args.max_video_minutes is not None
+                else 230.0
+            ),
+            run_minutes=float(args.run_minutes) if args.run_minutes is not None else None,
+            max_consecutive_gpu_errors=(
+                args.max_consecutive_gpu_errors
+                if args.max_consecutive_gpu_errors is not None
+                else 3
+            ),
+            stream=args.stream,
+        )
+        return StagedQuietBatchRunner(
+            args.roots,
+            options,
+            staging_dir=staging_dir,
+            quiet_window=quiet_window,
+            stage_target_hours=args.stage_target_hours,
+        ).run()
+
     batch_args = [
         *(str(root) for root in args.roots),
         "--asr-retries",
