@@ -617,6 +617,9 @@ def parse_arguments():
                                     "crash in one file does not lose the others; each pass's models are loaded "
                                     "again for every file. --no-ensemble-serial runs Pass 1 on all files, then "
                                     "Pass 2; each pass then starts once for all files.")
+    twopass_group.add_argument("--allow-rocm-batch", action="store_true",
+                               help="Advanced/debug: allow multi-file ROCm + WhisperSeg batches to share one "
+                                    "pass worker instead of automatic per-file process isolation.")
 
     # BYOP (Bring Your Own Provider) — external ASR tool integration
     byop_group = parser.add_argument_group("BYOP — Bring Your Own Provider")
@@ -3967,6 +3970,7 @@ def main():
                 log_level=log_level,
                 log_file=args.log_file,   # each pass writes its own file beside it (owner W509, way B)
                 serial_file_processing=getattr(args, 'ensemble_serial', True),
+                allow_rocm_batch=getattr(args, 'allow_rocm_batch', False),
                 # v1.9.2 (CFF1): rides worker_kwargs into every pass pipeline's
                 # constructor; Balanced/Fidelity honour it, the others ignore it.
                 model_refresh_audio_minutes=getattr(args, 'model_refresh_audio_minutes', DEFAULT_MODEL_REFRESH_AUDIO_MINUTES),

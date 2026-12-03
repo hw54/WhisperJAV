@@ -424,9 +424,21 @@ class PreflightChecker:
                and _ctranslate2_sees_cuda() else "CPU (not accelerated)")
         self.results.append(CheckResult(name="CTranslate2", status=CheckStatus.INFO,
                                         message=f"CTranslate2 (balanced, fast, faster): {ct2}"))
+        ort_desc = "CPU (not accelerated)"
+        try:
+            import onnxruntime as ort
+            ort_providers = ort.get_available_providers()
+            if "CUDAExecutionProvider" in ort_providers:
+                ort_desc = "GPU (CUDA)"
+            elif "MIGraphXExecutionProvider" in ort_providers:
+                ort_desc = "GPU (AMD MIGraphX)"
+            elif "ROCMExecutionProvider" in ort_providers:
+                ort_desc = "GPU (AMD ROCm)"
+        except Exception:
+            pass
         self.results.append(CheckResult(
             name="ONNX Runtime", status=CheckStatus.INFO,
-            message="ONNX Runtime (WhisperSeg speech segmenter): CPU (not accelerated) in every install"))
+            message=f"ONNX Runtime (WhisperSeg speech segmenter): {ort_desc}"))
 
         if value == "cpu":
             gpu = _nvidia_smi_gpu_name()
@@ -445,8 +457,15 @@ class PreflightChecker:
             if not torch.cuda.is_available():
                 return  # Already reported in CUDA check
             
+            rocm_version = getattr(torch.version, "hip", None)
+            if isinstance(rocm_version, str) and rocm_version:
+                self.results.append(CheckResult(
+                    name="PyTorch ROCm Build",
+                    status=CheckStatus.PASS,
+                    message=f"PyTorch compiled for ROCm {rocm_version}"
+                ))
             # Check if PyTorch was built with CUDA
-            if hasattr(torch, '_C') and hasattr(torch._C, '_cuda_getCompiledVersion'):
+            elif hasattr(torch, '_C') and hasattr(torch._C, '_cuda_getCompiledVersion'):
                 compiled_cuda = torch._C._cuda_getCompiledVersion()
                 runtime_cuda = torch.version.cuda
                 

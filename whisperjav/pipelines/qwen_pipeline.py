@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from pathlib import Path
@@ -78,6 +79,18 @@ class InputMode(Enum):
     ASSEMBLY = "assembly"
     CONTEXT_AWARE = "context_aware"
     VAD_SLICING = "vad_slicing"
+
+
+@dataclass(frozen=True)
+class QwenPreparedJob:
+    media_info: Dict[str, Any]
+    media_basename: str
+    master_metadata: Dict[str, Any]
+    pipeline_start: float
+    scene_paths: List[Tuple[str, float, float, float]]
+    vad_scene_paths: List[Tuple[str, float, float, float]]
+    orch_vad_paths: Optional[List[Tuple[str, float, float, float]]]
+    speech_regions_per_scene: Dict[int, Any]
 
 
 class QwenPipeline(BasePipeline):
@@ -202,6 +215,7 @@ class QwenPipeline(BasePipeline):
 
         # Output
         subs_language: str = "native",
+        batch_status_prefix: Optional[str] = None,
 
         **kwargs,
     ):
@@ -215,6 +229,7 @@ class QwenPipeline(BasePipeline):
 
         # Progress display
         self.progress_display = progress_display
+        self.batch_status_prefix = batch_status_prefix
 
         # === Input Mode Configuration ===
         # Parse input mode — legacy modes are mapped to assembly configs
@@ -721,6 +736,11 @@ class QwenPipeline(BasePipeline):
         Returns:
             Master metadata dictionary with paths, stats, quality metrics.
         """
+        prepared = self.prepare(media_info)
+        return self.transcribe_prepared(prepared)
+
+    def prepare(self, media_info: Dict) -> QwenPreparedJob:
+        """Run CPU/IO-heavy Qwen phases (1-4) before ASR text generation."""
         # Cross-cutting rule of the agreed error-handling table (2026-09-17):
         # anything that quietly fell short is reported in the run summary rather
         # than only in the log. Reset per file -- the pipeline object is reused
@@ -1037,6 +1057,35 @@ class QwenPipeline(BasePipeline):
         else:
             logger.info("Phase 4: Skipped (segmenter=none)")
 
+        return QwenPreparedJob(
+            media_info=media_info,
+            media_basename=media_basename,
+            master_metadata=master_metadata,
+            pipeline_start=pipeline_start,
+            scene_paths=scene_paths,
+            vad_scene_paths=_vad_scene_paths,
+            orch_vad_paths=_orch_vad_paths,
+            speech_regions_per_scene=speech_regions_per_scene,
+        )
+
+    def transcribe_prepared(self, prepared: QwenPreparedJob) -> Dict:
+        """Run GPU-heavy Qwen phases (5-9) from a prepared job."""
+        from whisperjav.modules import subs_sanitization_gate as gate
+
+        media_info = prepared.media_info
+        media_basename = prepared.media_basename
+        master_metadata = prepared.master_metadata
+        pipeline_start = prepared.pipeline_start
+        scene_paths = prepared.scene_paths
+        _orch_vad_paths = prepared.orch_vad_paths
+        speech_regions_per_scene = prepared.speech_regions_per_scene
+        input_file = Path(media_info["path"])
+        duration = master_metadata.get("duration_seconds", 0.0)
+        if not hasattr(self, "degradations"):
+            self.degradations = []
+        if not hasattr(self, "notes"):
+            self.notes = []
+
         # ==============================================================
         # PHASE 5: ASR TRANSCRIPTION (VRAM Block 2)
         # ==============================================================
@@ -1078,16 +1127,23 @@ class QwenPipeline(BasePipeline):
 
         # Convert Phase 4 speech regions: {idx: SegmentationResult} → List[List[Tuple]]
         orch_speech_regions = None
+        orch_speech_groups = None
         if speech_regions_per_scene:
             orch_speech_regions = []
+            orch_speech_groups = []
             for idx in range(len(scene_paths)):
                 if idx in speech_regions_per_scene:
                     seg_result = speech_regions_per_scene[idx]
                     orch_speech_regions.append(
                         [(s.start_sec, s.end_sec) for s in seg_result.segments]
                     )
+                    orch_speech_groups.append([
+                        [(s.start_sec, s.end_sec) for s in group]
+                        for group in seg_result.groups
+                    ])
                 else:
                     orch_speech_regions.append([])
+                    orch_speech_groups.append([])
 
         # Dual-track: orchestrator framer uses enhanced audio for framing
         orch_vad_paths = (
@@ -1100,6 +1156,7 @@ class QwenPipeline(BasePipeline):
             scene_audio_paths=orch_audio_paths,
             scene_durations=orch_durations,
             scene_speech_regions=orch_speech_regions,
+            scene_speech_groups=orch_speech_groups,
             vad_audio_paths=orch_vad_paths,
         )
 

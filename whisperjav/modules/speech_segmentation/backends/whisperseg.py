@@ -16,6 +16,8 @@ file at repo root for full attribution.
 Installation:
     pip install whisperjav[whisperseg]              # CPU
     pip install whisperjav[whisperseg-gpu]          # CUDA via onnxruntime-gpu
+    pip install whisperjav[whisperseg-migraphx]     # ROCm 7 via onnxruntime-migraphx
+    pip install whisperjav[whisperseg-rocm]         # Legacy ROCm EP
 
 Reference:
     Gu et al., "WhisperSeg: Positive Transfer of the Whisper Speech
@@ -85,6 +87,49 @@ _DEFAULT_METADATA: Dict[str, Any] = {
     "frame_duration_ms": 20,
     "total_duration_ms": 30000,
 }
+
+
+def _select_ort_providers(
+    available_providers: List[str],
+    force_cpu: bool,
+) -> Tuple[List[str], str]:
+    """Select ONNX Runtime execution providers for WhisperSeg."""
+    if force_cpu:
+        return ["CPUExecutionProvider"], "CPU"
+
+    if "CUDAExecutionProvider" in available_providers:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], "GPU (CUDA)"
+
+    if "MIGraphXExecutionProvider" in available_providers:
+        return ["MIGraphXExecutionProvider", "CPUExecutionProvider"], "GPU (MIGraphX)"
+
+    if "ROCMExecutionProvider" in available_providers:
+        return ["ROCMExecutionProvider", "CPUExecutionProvider"], "GPU (ROCm)"
+
+    return ["CPUExecutionProvider"], "CPU"
+
+
+def _assert_requested_provider_active(
+    requested_providers: List[str],
+    active_providers: List[str],
+    device_label: str,
+) -> None:
+    """Fail if ONNX Runtime silently drops a requested GPU provider."""
+    requested_primary = requested_providers[0] if requested_providers else None
+    if requested_primary in (None, "CPUExecutionProvider"):
+        return
+
+    if requested_primary in active_providers:
+        return
+
+    raise RuntimeError(
+        "WhisperSeg requested ONNX Runtime provider "
+        f"{requested_primary} for {device_label}, but the active providers are "
+        f"{active_providers}. ONNX Runtime likely failed to load GPU provider "
+        "dependencies. Install a CUDA/ROCm/MIGraphX runtime matching the "
+        "onnxruntime wheel, or explicitly set force_cpu=true if CPU execution "
+        "is intended."
+    )
 
 
 class WhisperSegSpeechSegmenter:
@@ -419,20 +464,12 @@ class WhisperSegSpeechSegmenter:
             # Build session options
             opts = ort.SessionOptions()
 
-            # Execution providers — CUDA first if available & allowed
+            # Execution providers — CUDA / MIGraphX / ROCm first if available & allowed
             available_providers = ort.get_available_providers()
-            use_gpu = (
-                not self.force_cpu
-                and "CUDAExecutionProvider" in available_providers
+            providers, self._actual_device = _select_ort_providers(
+                available_providers, self.force_cpu
             )
-            if use_gpu:
-                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                self._actual_device = "GPU (CUDA)"
-                opts.inter_op_num_threads = self.num_threads
-                opts.intra_op_num_threads = self.num_threads
-            else:
-                providers = ["CPUExecutionProvider"]
-                self._actual_device = "CPU"
+            if self._actual_device == "CPU":
                 if self.num_threads == 1:
                     optimal = max(1, multiprocessing.cpu_count() // 2)
                     opts.inter_op_num_threads = optimal
@@ -444,11 +481,19 @@ class WhisperSegSpeechSegmenter:
                 else:
                     opts.inter_op_num_threads = self.num_threads
                     opts.intra_op_num_threads = self.num_threads
+            else:
+                opts.inter_op_num_threads = self.num_threads
+                opts.intra_op_num_threads = self.num_threads
 
             # Create session
             try:
                 self._session = ort.InferenceSession(
                     model_path, providers=providers, sess_options=opts
+                )
+                _assert_requested_provider_active(
+                    providers,
+                    self._session.get_providers(),
+                    self._actual_device,
                 )
             except Exception as e:
                 logger.error(f"Failed to create WhisperSeg ONNX session: {e}")
