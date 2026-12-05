@@ -173,6 +173,26 @@ class TestLibraries:
         err = capsys.readouterr().err
         assert "['temperature']" not in err and "['top_p', 'top_k']" in err
 
+    def test_whisper_suppress_tokens_deprecation_only_filtered(self, capsys, clean_logging):
+        root = logging.getLogger()
+        root.handlers[:] = []
+        wj_logger.quiet_library_loggers(debug=False)
+        gen_utils = logging.getLogger("transformers.generation.utils")
+        gen_utils.warning(
+            "Passing `generation_config` together with generation-related "
+            "arguments=({'begin_suppress_tokens', 'suppress_tokens'}) is deprecated."
+        )
+        gen_utils.warning(
+            "Passing `generation_config` together with generation-related "
+            "arguments=({'suppress_tokens', 'begin_suppress_tokens'}) is deprecated."
+        )
+        gen_utils.warning(
+            "Passing `generation_config` together with generation-related "
+            "arguments=({'max_length'}) is deprecated."
+        )
+        err = capsys.readouterr().err
+        assert "begin_suppress_tokens" not in err and "max_length" in err
+
     def test_fireredvad_only_its_short_segment_line_is_filtered(self, capsys, clean_logging):
         root = logging.getLogger()
         root.handlers[:] = []

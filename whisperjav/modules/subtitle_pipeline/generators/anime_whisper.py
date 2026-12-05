@@ -172,6 +172,9 @@ class AnimeWhisperGenerator:
         # Local cache first, hub only when a file is missing (#415).
         from whisperjav.utils.offline_mode import load_cached_first
         self._processor = load_cached_first(WhisperProcessor, cfg["model_id"])
+        if getattr(self._processor, "tokenizer", None) is not None:
+            # WhisperTokenizer uses BPE; transformers 5.x ignores True and warns once per load.
+            self._processor.tokenizer.clean_up_tokenization_spaces = False
         self._model = load_cached_first(
             WhisperForConditionalGeneration,
             cfg["model_id"],
@@ -448,16 +451,25 @@ class AnimeWhisperGenerator:
                     waves,
                     sampling_rate=16000,
                     return_tensors="pt",
+                    return_attention_mask=True,
                 )
                 input_features = inputs.input_features.to(
                     device=self._device, dtype=self._dtype
                 )
+                gen_call_kwargs = dict(gen_base)
+                attention_mask = getattr(inputs, "attention_mask", None)
+                if attention_mask is not None:
+                    gen_call_kwargs["attention_mask"] = attention_mask.to(
+                        device=self._device
+                    )
                 generated_ids = self._model.generate(
                     input_features=input_features,
-                    **gen_base,
+                    **gen_call_kwargs,
                 )
                 texts = self._processor.batch_decode(
-                    generated_ids, skip_special_tokens=True
+                    generated_ids,
+                    skip_special_tokens=True,
+                    clean_up_tokenization_spaces=False,
                 )
                 for idx, audio_path, text in zip(idxs, chunk, texts):
                     results[idx] = TranscriptionResult(

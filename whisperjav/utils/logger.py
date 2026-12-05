@@ -143,6 +143,13 @@ _KNOWN_LIBRARY_LINES = {
     "transformers.modeling_rope_utils": ("Unrecognized keys in `rope_parameters`",),
     "transformers.generation.configuration_utils": (
         "The following generation flags are not valid and may be ignored: ['temperature'].",),
+    # transformers 5.x WhisperGenerationMixin.generate_with_fallback() (PR #48108 workaround) internally forwards
+    # suppress_tokens + begin_suppress_tokens alongside generation_config to super().generate(); no caller change
+    # can avoid it, while any other generation-related arg conflict still warns.
+    "transformers.generation.utils": (
+        "Passing `generation_config` together with generation-related arguments=({'begin_suppress_tokens', 'suppress_tokens'})",
+        "Passing `generation_config` together with generation-related arguments=({'suppress_tokens', 'begin_suppress_tokens'})",
+    ),
     "transformers.processing_utils": ("`Qwen3ASRProcessor` defines `feature_extractor_class",),
     "fireredvad.core.vad_postprocessor": ("Unexpected short speech segment, check vad_postprocessor.py",),
 }

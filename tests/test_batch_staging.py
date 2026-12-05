@@ -490,12 +490,17 @@ def test_anime_whisper_generate_batch_duration_sorts_and_preserves_order() -> No
             return self.lengths
 
     class _Processor:
-        def __call__(self, waves, sampling_rate, return_tensors):
+        def __call__(self, waves, sampling_rate, return_tensors, return_attention_mask=False):
+            assert return_attention_mask is True
             lengths = [len(w) for w in waves]
             seen_batch_lengths.append(lengths)
-            return types.SimpleNamespace(input_features=_Features(lengths))
+            return types.SimpleNamespace(
+                input_features=_Features(lengths),
+                attention_mask=_Features(lengths),
+            )
 
-        def batch_decode(self, ids, skip_special_tokens):
+        def batch_decode(self, ids, skip_special_tokens, clean_up_tokenization_spaces=True):
+            assert clean_up_tokenization_spaces is False
             return [f"len={x}" for x in ids]
 
     class _Model:

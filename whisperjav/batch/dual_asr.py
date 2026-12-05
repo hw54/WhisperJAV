@@ -544,6 +544,10 @@ def run_kotoba_dual_asr_worker(
     import soundfile as sf  # type: ignore[import-not-found]
     import torch  # type: ignore[import-not-found]
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor  # type: ignore[import-not-found]
+    from whisperjav.utils.logger import hide_weight_loading_bar, quiet_library_loggers
+
+    quiet_library_loggers(debug=False)
+    hide_weight_loading_bar()
 
     t_start = time.perf_counter()
     audio, sr = sf.read(str(wav_path), dtype="float32")
@@ -562,6 +566,8 @@ def run_kotoba_dual_asr_worker(
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         dtype = torch.float16 if device.startswith("cuda") else torch.float32
         processor = AutoProcessor.from_pretrained(model_id)
+        if getattr(processor, "tokenizer", None) is not None:
+            processor.tokenizer.clean_up_tokenization_spaces = False
         model = AutoModelForSpeechSeq2Seq.from_pretrained(
             model_id,
             dtype=dtype,
@@ -579,21 +585,30 @@ def run_kotoba_dual_asr_worker(
         with torch.inference_mode():
             for i in range(0, len(chunks), max(1, batch_size)):
                 batch = chunks[i : i + max(1, batch_size)]
-                feats = processor(
+                inputs = processor(
                     [b[2] for b in batch],
                     sampling_rate=sr,
                     return_tensors="pt",
-                ).input_features.to(device, dtype=dtype)
-                gen_ids = model.generate(
-                    feats,
-                    language="ja",
-                    task="transcribe",
-                    return_timestamps=True,
-                    max_length=260,
-                    condition_on_prev_tokens=False,
-                    no_repeat_ngram_size=4,
+                    return_attention_mask=True,
                 )
-                decoded = processor.batch_decode(gen_ids, skip_special_tokens=False)
+                feats = inputs.input_features.to(device, dtype=dtype)
+                gen_kwargs: dict[str, Any] = {
+                    "language": "ja",
+                    "task": "transcribe",
+                    "return_timestamps": True,
+                    "max_length": 260,
+                    "condition_on_prev_tokens": False,
+                    "no_repeat_ngram_size": 4,
+                }
+                attn_mask = getattr(inputs, "attention_mask", None)
+                if attn_mask is not None:
+                    gen_kwargs["attention_mask"] = attn_mask.to(device)
+                gen_ids = model.generate(feats, **gen_kwargs)
+                decoded = processor.batch_decode(
+                    gen_ids,
+                    skip_special_tokens=False,
+                    clean_up_tokenization_spaces=False,
+                )
                 for (t_base, t_lim, _seg), raw_txt in zip(batch, decoded):
                     pairs = _WHISPER_TS_SPAN_RE.findall(raw_txt)
                     if pairs:

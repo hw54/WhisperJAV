@@ -301,6 +301,49 @@ class TestGeneratorConfig:
     def test_without_the_models_own_limit_the_limit_is_passed(self):
         assert self._generate_kwargs(model_max_length=None)["max_new_tokens"] == 444
 
+    def test_generate_batch_passes_attention_mask_and_disables_bpe_cleanup(self):
+        import types
+        import numpy as np
+        from whisperjav.modules.subtitle_pipeline.generators.anime_whisper import AnimeWhisperGenerator
+
+        gen = AnimeWhisperGenerator(batch_size=2)
+        proc_calls = []
+        gen_calls = []
+        decode_calls = []
+
+        class TensorStub:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def to(self, device=None, dtype=None):
+                return f"{self.tag}:{device}:{dtype}"
+
+        class Processor:
+            def __call__(self, audio, **kwargs):
+                proc_calls.append(kwargs)
+                return types.SimpleNamespace(
+                    input_features=TensorStub("feats"),
+                    attention_mask=TensorStub("mask"),
+                )
+
+            def batch_decode(self, ids, **kwargs):
+                decode_calls.append(kwargs)
+                return ["テスト1", "テスト2"]
+
+        class Model:
+            generation_config = types.SimpleNamespace(max_length=448)
+
+            def generate(self, **kwargs):
+                gen_calls.append(kwargs)
+                return [[1], [2]]
+
+        gen._loaded, gen._processor, gen._model, gen._device, gen._dtype = True, Processor(), Model(), "cpu", None
+        res = gen.generate_batch([np.zeros(16000, dtype=np.float32), np.zeros(16000, dtype=np.float32)])
+        assert [r.text for r in res] == ["テスト1", "テスト2"]
+        assert proc_calls[0]["return_attention_mask"] is True
+        assert gen_calls[0]["attention_mask"] == "mask:cpu:None"
+        assert decode_calls[0]["clean_up_tokenization_spaces"] is False
+
     def test_not_loaded_initially(self):
         from whisperjav.modules.subtitle_pipeline.generators.anime_whisper import (
             AnimeWhisperGenerator,
