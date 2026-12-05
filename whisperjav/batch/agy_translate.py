@@ -29,9 +29,9 @@ from .story_polish import (
 )
 
 DEFAULT_AGY_BIN = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
-DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_AGY_MODEL = "gemini-4-neon-low"
 DEFAULT_AGY_EFFORT = "low"
-DEFAULT_BATCH_SIZE = 85
+DEFAULT_BATCH_SIZE = 60
 DEFAULT_MIN_FIVE_HOUR_PCT = 5
 DEFAULT_MIN_WEEKLY_PCT = 5
 
@@ -88,13 +88,45 @@ def _load_rich_jav_rules() -> str:
     )
 
 
-HYDROGEN_OUTPUT_PROTOCOL = """STRICT EXECUTION & OUTPUT FORMAT (NO TOOLS, NO PROSE):
-1. Do NOT invoke any tools or read any files. Translate strictly 1-to-1 into Simplified Chinese.
+DEFAULT_AGY_AGENT_NAME = "subtitle-translator"
+
+HYDROGEN_OUTPUT_PROTOCOL = """STRICT EXECUTION & OUTPUT FORMAT (ALL TOOLS DISABLED, NO PROSE):
+1. Translate strictly 1-to-1 into Simplified Chinese. Stay faithful to the source line — never invent extra adjectives, apologies, or actions not present in the source (or `【別聴】`).
 2. NEVER copy `【別聴:...】`, `[...]` speaker tags, or parenthesized translator glosses into output.
-3. SPEAKER TURNS: Whenever a single subtitle cue contains 2 speakers talking back-and-forth (Q&A, refusal + command, ordering + reply), format cleanly on two lines starting with `- ` (first line `no|- A`, next line `- B`):
+3. EXPLICITNESS: Preserve raw explicitness faithfully in sex scenes using idiomatic spoken Chinese dirty talk (never soften to clinical/euphemistic wording).
+4. SPEAKER TURNS (REQUIRED): Whenever a single subtitle cue contains 2 speakers talking back-and-forth (Q&A, refusal + command, ordering + reply), you MUST split it across two lines starting with `- ` (first line `no|- A`, immediately followed by `- B` on the next line):
 12|- 要吃饭吗？
 - 发短信说过不吃了。
-4. OUTPUT ONLY `no|zh` lines (one per source line, exact same line numbers, no markdown fences, no commentary, no `<summary>` or `<scene>` tags)."""
+5. OUTPUT ONLY `no|zh` entries (exact same line numbers, no markdown fences, no commentary, no `<summary>` or `<scene>` tags)."""
+
+_BRIEF_REASONING_LINE = (
+    "\n6. BRIEF REASONING: Keep internal reasoning ultra-brief — translate ordinary/clear lines directly "
+    "without deliberating, spending thought ONLY on genuinely garbled Whisper ASR mishearings."
+)
+
+
+def _write_zero_tool_agent(workspace_dir: Path, system_prompt: str) -> str:
+    """Create an ephemeral zero-tool agy custom agent inside the isolated temp workspace.
+
+    Strips ~7,100 tokens/turn of built-in coding/browser/MCP tool schemas from agy's prompt.
+    """
+    agent_dir = workspace_dir / ".agents" / "agents" / DEFAULT_AGY_AGENT_NAME
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    agent_md = (
+        "---\n"
+        f"name: {DEFAULT_AGY_AGENT_NAME}\n"
+        "description: Pure Japanese-to-Simplified-Chinese subtitle translator with zero tools.\n"
+        "tools: []\n"
+        "mainAgent: true\n"
+        "subagent: false\n"
+        "skills: []\n"
+        "plugins: []\n"
+        "mcpServers: []\n"
+        "---\n"
+        f"{system_prompt.strip()}\n"
+    )
+    (agent_dir / "agent.md").write_text(agent_md, encoding="utf-8")
+    return DEFAULT_AGY_AGENT_NAME
 
 
 def parse_agy_reset_time(reset_str: str, *, now: datetime | None = None) -> datetime | None:
@@ -609,6 +641,11 @@ def translate_movie_with_agy(
 
     with tempfile.TemporaryDirectory(prefix="agy_empty_cwd_") as empty_dir_str:
         empty_cwd = Path(empty_dir_str)
+        # Carbon stays faster & cleaner with thinking off (th=0); mentioning reasoning wakes its thinking mode.
+        is_carbon = "carbon" in (model or "").lower()
+        protocol_block = HYDROGEN_OUTPUT_PROTOCOL if is_carbon else (HYDROGEN_OUTPUT_PROTOCOL + _BRIEF_REASONING_LINE)
+        system_prompt = f"{_load_rich_jav_rules()}\n\n{protocol_block}"
+        agent_name = _write_zero_tool_agent(empty_cwd, system_prompt)
 
         def _call_agy_turn(prompt: str, *, retries: int = 2) -> dict[str, Any]:
             nonlocal conv_id, last_usage
@@ -618,6 +655,8 @@ def translate_movie_with_agy(
                     agy_bin,
                     "-p",
                     prompt,
+                    "--agent",
+                    agent_name,
                     "--model",
                     model,
                     "--effort",
@@ -713,34 +752,45 @@ def translate_movie_with_agy(
             )
             body = _format_batch_lines(b)
 
-            if b_idx == 0 or not conv_id:
-                rich_rules = _load_rich_jav_rules()
-                prompt = (
-                    f"{rich_rules}\n\n"
-                    f"=== MOVIE CONTEXT ===\n{ctx_block}\n\n"
-                    f"{HYDROGEN_OUTPUT_PROTOCOL}\n\n"
-                    f"{prev_block}{next_block}"
-                    f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):\n"
-                    f"{body}"
-                )
-            else:
-                prompt = (
+            def _build_batch_prompt(force_full: bool) -> str:
+                if b_idx == 0 or not conv_id or force_full:
+                    return (
+                        f"=== MOVIE CONTEXT ===\n{ctx_block}\n\n"
+                        f"{prev_block}{next_block}"
+                        f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):\n"
+                        f"{body}"
+                    )
+                brief_hint = "" if is_carbon else "Keep reasoning ultra-brief; "
+                return (
                     "Continue translating with the EXACT same JAV explicitness, ASR phonetic recovery, locked character names/roles, and two-line `- A\\n- B` speaker-turn discipline. "
-                    "Output ONLY `no|zh` lines, no tools, no commentary.\n"
+                    f"{brief_hint}output ONLY `no|zh` entries.\n"
                     f"{next_block}"
                     f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):\n"
                     f"{body}"
                 )
 
             tb = time.perf_counter()
-            try:
-                res = _call_agy_turn(prompt)
-            except AgyQuotaExhaustedError:
-                _save_state(b_idx)
-                raise
+            min_expected = max(1, len(b) // 2)
+            parsed: dict[int, str] = {}
+            for fmt_attempt in range(3):
+                prompt = _build_batch_prompt(force_full=(fmt_attempt > 0))
+                try:
+                    res = _call_agy_turn(prompt)
+                except AgyQuotaExhaustedError:
+                    _save_state(b_idx)
+                    raise
+                resp_text = str(res.get("response") or "")
+                parsed = parse_pipe_translations(resp_text, valid_nos)
+                if len(parsed) >= min_expected:
+                    break
+                preview = resp_text.replace("\n", " ").strip()[:140]
+                log_fn(
+                    f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 异常输出 "
+                    f"({len(parsed)}/{len(b)} 句，尝试 {fmt_attempt + 1}/3，重置会话重试): {preview}"
+                )
+                # Drop poisoned/refused conversation so subsequent turns don't inherit refusal state
+                conv_id = None
 
-            resp_text = str(res.get("response") or "")
-            parsed = parse_pipe_translations(resp_text, valid_nos)
             zh_map.update(parsed)
             _save_state(b_idx + 1)
             dt_b = time.perf_counter() - tb
@@ -751,7 +801,7 @@ def translate_movie_with_agy(
 
         # Single repair turn inside same conversation if any lines were skipped
         missing = [c for c in cues if not zh_map.get(c["no"])]
-        if missing:
+        if missing and len(missing) <= max(20, int(0.35 * len(cues))):
             missing_nos = {c["no"] for c in missing}
             body = "\n".join(f"{x['no']}|{x['tx_src']}" for x in missing)
             try:
@@ -766,6 +816,26 @@ def translate_movie_with_agy(
                 raise
             except Exception as exc:
                 log_fn(f"  [agy/{target.video_stem}] 补漏轮跳过：{exc}")
+
+    missing_final = sum(1 for c in cues if not zh_map.get(c["no"]))
+    max_allowed_missing = max(5, int(0.10 * len(cues)))
+    if missing_final == len(cues) or missing_final > max_allowed_missing:
+        return MovieTranslationResult(
+            video_stem=target.video_stem,
+            source_kind=target.source_kind,
+            status="error",
+            output_zh_srt=str(target.output_zh_srt),
+            total_cues=len(cues),
+            diff_cues=diff_cnt,
+            missing_cues=missing_final,
+            batches_done=len(batches),
+            batches_total=len(batches),
+            elapsed_sec=round(time.perf_counter() - t0, 1),
+            conversation_id=conv_id,
+            model=model,
+            effort=effort,
+            error=f"untranslated cues exceeded threshold ({missing_final}/{len(cues)}); aborted writeback",
+        )
 
     # Atomic writeback (with optional backup of previous DeepSeek SRT)
     target.output_zh_srt.parent.mkdir(parents=True, exist_ok=True)

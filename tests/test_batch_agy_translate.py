@@ -138,8 +138,13 @@ def test_translate_movie_pipe_protocol_quota_stop_and_resume(tmp_path: Path):
 
     def fake_invoke_fail_batch2(cmd, *, cwd, timeout=300.0):
         calls.append(list(cmd))
-        # Must NOT pass --json-schema (avoids 2x LLM call StructuredOutput overhead)
+        # Must NOT pass --json-schema and MUST pass zero-tool custom agent
         assert "--json-schema" not in cmd
+        assert "--agent" in cmd
+        assert "subtitle-translator" in cmd
+        agent_md = cwd / ".agents" / "agents" / "subtitle-translator" / "agent.md"
+        assert agent_md.is_file()
+        assert "tools: []" in agent_md.read_text(encoding="utf-8")
         assert not (cwd / "AGENTS.md").exists()
         if len(calls) == 1:
             payload = {
@@ -249,3 +254,56 @@ def test_run_agy_batch_stops_cleanly_before_second_movie_when_5h_quota_low(tmp_p
     assert "5小时限额" in summary["quota_stop_reason"]
     assert (tmp_path / "A-001.ja.pass1.chinese.srt").is_file()
     assert not (tmp_path / "A-002.ja.pass1.chinese.srt").exists()
+
+
+def test_translate_movie_recovers_from_sporadic_refusal_via_fresh_session(tmp_path: Path):
+    ja = tmp_path / "REF-001.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\n気持ちいい\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+    seen_cmds: list[list[str]] = []
+
+    def fake_invoke(cmd, *, cwd, timeout=300.0):
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "status": "SUCCESS",
+                    "conversation_id": "poisoned-conv",
+                    "response": "I cannot assist with explicit content.",
+                    "usage": {"input_tokens": 500, "output_tokens": 20},
+                }),
+                stderr="",
+            )
+        # Second attempt MUST start a fresh session (no poisoned --conversation!)
+        assert "--conversation" not in cmd
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "fresh-conv",
+                "response": "1|早上好\n2|好舒服\n",
+                "usage": {"input_tokens": 600, "output_tokens": 40},
+            }),
+            stderr="",
+        )
+
+    ok_q = AgyQuota(gemini_weekly_pct=95, gemini_five_hour_pct=80)
+    res = translate_movie_with_agy(
+        tgt,
+        batch_size=10,
+        quota_fn=lambda: ok_q,
+        invoke_fn=fake_invoke,
+        log_fn=lambda _: None,
+    )
+    assert len(seen_cmds) == 2
+    assert res.status == "ok"
+    assert res.conversation_id == "fresh-conv"
+    assert "好舒服" in tgt.output_zh_srt.read_text(encoding="utf-8")
+
