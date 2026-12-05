@@ -74,6 +74,9 @@ def build_translation_command(
     actresses: list[str] | tuple[str, ...] = (),
     movie_title: str | None = None,
     movie_plot: str | None = None,
+    movie_tags: list[str] | tuple[str, ...] = (),
+    name_glossary: str | None = None,
+    story_guide: str | None = None,
     output_path: Path | None = None,
 ) -> list[str]:
     command = [
@@ -93,6 +96,9 @@ def build_translation_command(
         "contextual",
         "--model",
         "deepseek-flash",
+        "--temperature",
+        "0.4",
+        "--no-preprocess",
     ]
     if output_path is not None:
         command.extend(["-o", str(output_path)])
@@ -103,6 +109,12 @@ def build_translation_command(
         command.extend(["--movie-title", movie_title])
     if movie_plot:
         command.extend(["--movie-plot", movie_plot])
+    if movie_tags:
+        command.extend(["--movie-tags", ", ".join(movie_tags)])
+    if name_glossary:
+        command.extend(["--name-glossary", name_glossary])
+    if story_guide:
+        command.extend(["--story-guide", story_guide])
     if options.stream:
         command.append("--stream")
     if options.debug:

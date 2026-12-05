@@ -9,9 +9,15 @@ from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 
 from . import cli as batch_cli
+from .dual_asr import DEFAULT_DUAL_ASR_MODEL
+from .hardware import AmdRocmAdapter
 from .models import BatchOptions
+from .story_polish import DEFAULT_POLISH_MODEL
 from .staging import (
-    DEFAULT_STAGE_TARGET_HOURS,
+    DEFAULT_HEARTBEAT_EVERY_VIDEOS,
+    DEFAULT_OFFPEAK_LEAD_MINUTES,
+    DEFAULT_STAGE_HI_HOURS,
+    DEFAULT_STAGE_LO_HOURS,
     QuietWindow,
     StagedQuietBatchRunner,
     default_staging_dir,
@@ -64,19 +70,84 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--quiet-window",
         type=str,
         default=None,
-        help="Daily local quiet window HH:MM-HH:MM (e.g. 00:00-07:30) with zero NAS I/O via local NVMe staging.",
+        help="Daily local quiet window HH:MM-HH:MM (e.g. 23:00-09:00) with zero NAS I/O via local NVMe staging.",
     )
     parser.add_argument(
         "--staging-dir",
         type=Path,
         default=None,
-        help="Local NVMe staging directory for sequential audio pull + offline crunch + burst writeback.",
+        help="Local NVMe staging directory for pipelined pull pool + offline crunch + post-pull writeback.",
     )
     parser.add_argument(
+        "--stage-hi-hours",
         "--stage-target-hours",
+        dest="stage_hi_hours",
         type=float,
-        default=DEFAULT_STAGE_TARGET_HOURS,
-        help=f"Target video hours kept staged on local NVMe (default: {DEFAULT_STAGE_TARGET_HOURS}).",
+        default=DEFAULT_STAGE_HI_HOURS,
+        help=f"Pull pool high watermark in video hours on local NVMe (default: {DEFAULT_STAGE_HI_HOURS}).",
+    )
+    parser.add_argument(
+        "--stage-lo-hours",
+        type=float,
+        default=None,
+        help=(
+            f"Pull pool low watermark in video hours that triggers a NAS refill up to high watermark "
+            f"(default: {DEFAULT_STAGE_LO_HOURS} when hi >= {DEFAULT_STAGE_HI_HOURS}, else hi/2)."
+        ),
+    )
+    parser.add_argument(
+        "--on-event-hook",
+        "--on-actress-complete-hook",
+        dest="on_actress_complete_hook",
+        type=str,
+        default=None,
+        help="Shell command invoked with JSON heartbeat/event payload on stdin (actress_complete, pull, quiet/peak transitions, progress milestones).",
+    )
+    parser.add_argument(
+        "--heartbeat-every-videos",
+        type=_nonnegative_int,
+        default=DEFAULT_HEARTBEAT_EVERY_VIDEOS,
+        help=f"Send a progress heartbeat after N newly completed videos since the last heartbeat (0 to disable, default: {DEFAULT_HEARTBEAT_EVERY_VIDEOS}).",
+    )
+    parser.add_argument(
+        "--offpeak-translate",
+        action="store_true",
+        help="Defer DeepSeek translation submissions during weekday peak hours (Mon-Fri 09:00-12:00 & 14:00-18:00 BJT).",
+    )
+    parser.add_argument(
+        "--offpeak-lead-minutes",
+        type=_nonnegative_int,
+        default=DEFAULT_OFFPEAK_LEAD_MINUTES,
+        help=f"Stop dispatching new translations N minutes before peak starts (default: {DEFAULT_OFFPEAK_LEAD_MINUTES}).",
+    )
+    parser.add_argument(
+        "--duration-catalog",
+        type=Path,
+        default=None,
+        help="Optional local JSON catalog mapping actress directory names to estimated audio hours (avoids NAS scans for ETA).",
+    )
+    parser.add_argument(
+        "--dual-asr",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Stage 1B GPU FP16 kotoba-whisper-v2.0 on non-moan dialogue windows after anime-whisper (default: enabled).",
+    )
+    parser.add_argument(
+        "--dual-asr-model",
+        type=str,
+        default=DEFAULT_DUAL_ASR_MODEL,
+        help=f"Secondary HuggingFace Whisper model for Stage 1B Dual-ASR (default: {DEFAULT_DUAL_ASR_MODEL}).",
+    )
+    parser.add_argument(
+        "--polish-model",
+        type=str,
+        default=DEFAULT_POLISH_MODEL,
+        help=f"DeepSeek model for Stage 4 sparse cached 2-pass chief-editor polish (default: {DEFAULT_POLISH_MODEL}).",
+    )
+    parser.add_argument(
+        "--asr-only",
+        action="store_true",
+        help="Run Dual-ASR only and output Japanese SRT + .dual_asr.json (local archive + NAS writeback), skipping LLM translation.",
     )
     return parser.parse_args(argv)
 
@@ -138,7 +209,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             options,
             staging_dir=staging_dir,
             quiet_window=quiet_window,
-            stage_target_hours=args.stage_target_hours,
+            hi_watermark_hours=args.stage_hi_hours,
+            lo_watermark_hours=args.stage_lo_hours,
+            on_actress_complete_hook=args.on_actress_complete_hook,
+            heartbeat_every_videos=args.heartbeat_every_videos,
+            offpeak_translate=args.offpeak_translate,
+            offpeak_lead_minutes=args.offpeak_lead_minutes,
+            duration_catalog_path=args.duration_catalog,
+            enable_dual_asr=args.dual_asr,
+            dual_asr_model=args.dual_asr_model,
+            polish_model=args.polish_model,
+            asr_only=args.asr_only,
+            hardware_adapter=AmdRocmAdapter(),
         ).run()
 
     batch_args = [

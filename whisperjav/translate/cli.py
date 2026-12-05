@@ -170,6 +170,15 @@ def build_extra_context(args) -> str:
     if hasattr(args, 'movie_plot') and getattr(args, 'movie_plot'):
         context_parts.append(f"Plot: {args.movie_plot}")
 
+    if hasattr(args, 'movie_tags') and getattr(args, 'movie_tags'):
+        context_parts.append(f"Genres/Tags: {args.movie_tags}")
+
+    if hasattr(args, 'name_glossary') and getattr(args, 'name_glossary'):
+        context_parts.append(str(args.name_glossary))
+
+    if hasattr(args, 'story_guide') and getattr(args, 'story_guide'):
+        context_parts.append(str(args.story_guide))
+
     return '\n'.join(context_parts) if context_parts else ""
 
 
@@ -313,6 +322,11 @@ def main():
         help=f"Max batch size (default: {settings.get('max_batch_size', 30)})"
     )
     process_group.add_argument(
+        '--no-preprocess',
+        action='store_true',
+        help="Disable PySubtrans subtitle pre-splitting/post-processing to preserve 1-to-1 sentence boundaries and save tokens"
+    )
+    process_group.add_argument(
         '--translate-gpu-layers',
         type=int,
         default=-1,
@@ -333,6 +347,9 @@ def main():
     meta_group.add_argument('--movie-title', help="Movie title for context")
     meta_group.add_argument('--actress', help="Actress name for context")
     meta_group.add_argument('--movie-plot', help="Plot summary for context")
+    meta_group.add_argument('--movie-tags', help="Comma-separated movie genres/tags for context")
+    meta_group.add_argument('--name-glossary', help="Structured character/actress name glossary for consistent naming")
+    meta_group.add_argument('--story-guide', help="Structured story, role-address, and persona voice translation guide")
 
     # Output options
     output_group = parser.add_argument_group("Output Options")
@@ -573,6 +590,9 @@ def main():
     if provider_name == 'custom' and getattr(args, 'temperature', None) is None:
         provider_options.pop('temperature', None)
         provider_options['_server_temperature'] = True
+    if getattr(args, 'no_preprocess', False):
+        provider_options['preprocess_subtitles'] = False
+        provider_options['postprocess_translation'] = False
 
     # Build extra context
     extra_context = build_extra_context(args)

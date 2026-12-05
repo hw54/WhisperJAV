@@ -578,8 +578,11 @@ class BatchScheduler:
                 _progress_message(self.progress, f"正在处理ASR：{item.video_path.name}")
             retry_env = None
             if attempt > 0 and _is_fatal_gpu_asr_error(last_error):
-                retry_env = dict(os.environ)
-                retry_env["AMD_SERIALIZE_KERNEL"] = "3"
+                from .hardware import resolve_hardware_adapter
+
+                escalated = resolve_hardware_adapter("auto").gpu_retry_env(os.environ)
+                if escalated is not None:
+                    retry_env, _ = escalated
             run_kwargs: dict[str, object] = {
                 "heartbeat": lambda elapsed: _progress_message(
                     self.progress,

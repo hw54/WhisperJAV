@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SPLIT_RE = re.compile(r"[,;、，\n\r]+")
-MAX_MOVIE_PLOT_CONTEXT_CHARS = 500
+MAX_MOVIE_PLOT_CONTEXT_CHARS = 1500
+MAX_MOVIE_TAGS = 12
 TITLE_FIELDS = ("title", "originaltitle", "sorttitle")
 PLOT_FIELDS = ("plot", "outline", "tagline")
+TAG_FIELDS = ("tag", "genre")
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class NfoMetadataResult:
     actresses: tuple[str, ...]
     movie_title: str | None = None
     movie_plot: str | None = None
+    movie_tags: tuple[str, ...] = ()
     error: str | None = None
 
 
@@ -55,6 +58,7 @@ def extract_metadata_from_nfo(nfo_path: Path) -> NfoMetadataResult:
         return NfoMetadataResult(actresses=(), error=str(exc))
 
     values: list[str] = []
+    tag_values: list[str] = []
     for element in root.iter():
         name = _local_name(element.tag)
         if name == "actor":
@@ -66,10 +70,15 @@ def extract_metadata_from_nfo(nfo_path: Path) -> NfoMetadataResult:
                 values.extend(_split_names(element.text))
         elif name in {"actress", "cast", "performer"} and element.text:
             values.extend(_split_names(element.text))
+        elif name in TAG_FIELDS and element.text:
+            tag_norm = _normalize_context_text(element.text)
+            if tag_norm:
+                tag_values.append(tag_norm)
     return NfoMetadataResult(
         actresses=tuple(_dedupe(values)),
         movie_title=_first_nonempty_text(root, TITLE_FIELDS),
         movie_plot=_truncated_context(_first_nonempty_text(root, PLOT_FIELDS)),
+        movie_tags=tuple(_dedupe(tag_values)[:MAX_MOVIE_TAGS]),
     )
 
 

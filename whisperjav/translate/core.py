@@ -323,6 +323,53 @@ def apply_deepseek_thinking_patch(translator, model: str, debug: bool = False) -
     return True
 
 
+def apply_usage_tracker_patch(translator, model: str, *, include_stream_usage: bool = False):
+    """Capture per-request token usage (including DeepSeek prompt cache hit/miss) from CustomClient.
+
+    Wraps ``client._update_usage`` and ``client._make_request`` (and optionally
+    ``client._handle_streaming_request`` to request ``stream_options.include_usage``)
+    without modifying PySubtrans.
+    """
+    from .usage import UsageAccumulator
+
+    client = getattr(translator, 'client', None)
+    if client is None or not hasattr(client, '_update_usage') or not hasattr(client, '_make_request'):
+        return None
+
+    tracker = UsageAccumulator(model=model or "deepseek-flash")
+    orig_update_usage = client._update_usage
+    orig_make_request = client._make_request
+
+    def _patched_update_usage(response, usage, _orig=orig_update_usage):
+        _orig(response, usage)
+        if isinstance(response, dict) and isinstance(usage, dict):
+            response['_whisperjav_raw_usage'] = dict(usage)
+
+    def _patched_make_request(request, temperature, _orig=orig_make_request):
+        response = _orig(request, temperature)
+        if isinstance(response, dict):
+            raw_usage = response.pop('_whisperjav_raw_usage', None)
+            if isinstance(raw_usage, dict):
+                tracker.record(raw_usage)
+        return response
+
+    client._update_usage = _patched_update_usage
+    client._make_request = _patched_make_request
+
+    if include_stream_usage and hasattr(client, '_handle_streaming_request'):
+        orig_stream = client._handle_streaming_request
+
+        def _patched_stream(request, request_body, _orig=orig_stream):
+            if isinstance(request_body, dict):
+                request_body = dict(request_body)
+                request_body.setdefault('stream_options', {'include_usage': True})
+            return _orig(request, request_body)
+
+        client._handle_streaming_request = _patched_stream
+
+    return tracker
+
+
 def apply_server_temperature_patch(translator, debug: bool = False) -> bool:
     """Leave the temperature to a custom server: drop it from the request body (#444).
 
@@ -953,6 +1000,12 @@ def translate_subtitle(
         if provider_config.get('pysubtrans_name') == 'DeepSeek':
             apply_deepseek_thinking_patch(translator, model, debug=debug)
 
+        _usage_tracker = apply_usage_tracker_patch(
+            translator,
+            model,
+            include_stream_usage=(provider_config.get('pysubtrans_name') == 'DeepSeek'),
+        )
+
         # Custom server keeps its own temperature (#444)
         if _server_temperature:
             apply_server_temperature_patch(translator, debug=debug)
@@ -995,7 +1048,7 @@ def translate_subtitle(
         # Enable resume mode to skip already-translated batches when resuming
         # This is critical for interrupted translations - without it, the translator
         # will re-translate everything from the beginning even if a .subtrans file exists
-        if provider_config.get('whisperjav_provider') == 'ollama':
+        if provider_config.get('whisperjav_provider') in ('ollama', 'deepseek'):
             if not apply_translation_context_filter(translator):
                 print("[TRANSLATE]   WARNING: Could not install context tag filter", file=sys.stderr)
 
@@ -1341,6 +1394,35 @@ def translate_subtitle(
             print(f"[TRANSLATE]   Output file may be empty or contain only originals.", file=sys.stderr)
         print(f"[TRANSLATE] " + "=" * 50, file=sys.stderr)
         print(f"", file=sys.stderr)
+
+        if _usage_tracker is not None and _usage_tracker.requests > 0:
+            try:
+                from .usage import UsageAccumulator, usage_sidecar_path
+
+                _sidecar = usage_sidecar_path(output_path)
+                # If resuming an interrupted translation, accumulate onto any prior partial sidecar
+                if getattr(project, 'existing_project', False) and _sidecar.is_file():
+                    _prev = UsageAccumulator.load(_sidecar)
+                    if _prev is not None:
+                        _usage_tracker.requests += _prev.requests
+                        _usage_tracker.peak_requests += _prev.peak_requests
+                        _usage_tracker.offpeak_requests += _prev.offpeak_requests
+                        _usage_tracker.prompt_tokens += _prev.prompt_tokens
+                        _usage_tracker.cache_hit_tokens += _prev.cache_hit_tokens
+                        _usage_tracker.cache_miss_tokens += _prev.cache_miss_tokens
+                        _usage_tracker.output_tokens += _prev.output_tokens
+                        _usage_tracker.reasoning_tokens += _prev.reasoning_tokens
+                        _usage_tracker.total_tokens += _prev.total_tokens
+                        _usage_tracker.cost_cny += _prev.cost_cny
+                _usage_tracker.save(_sidecar)
+                print(
+                    f"[TRANSLATE]   Token usage: total={_usage_tracker.total_tokens:,} "
+                    f"(miss={_usage_tracker.cache_miss_tokens:,} / cached={_usage_tracker.cache_hit_tokens:,} / "
+                    f"out={_usage_tracker.output_tokens:,}) | cost=¥{_usage_tracker.cost_cny:.4f}",
+                    file=sys.stderr,
+                )
+            except Exception as _uerr:
+                print(f"[TRANSLATE]   Warning: Could not save usage sidecar: {_uerr}", file=sys.stderr)
 
         # Return None on total failure so cli.py reports it as failed
         return output_path if _translation_success else None

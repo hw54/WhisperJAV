@@ -414,6 +414,8 @@ unix = [
 [project.scripts]
 whisperjav = "whisperjav.main:main"
 whisperjav-batch = "whisperjav.batch.cli:main"
+whisperjav-asr-batch = "whisperjav.batch.asr_cli:main"
+whisperjav-translate-batch = "whisperjav.batch.translate_daemon:main"
 whisperjav-amd-batch = "whisperjav.batch.amd_cli:main"
 whisperjav-gui = "whisperjav.webview_gui.main:main"
 whisperjav-translate = "whisperjav.translate.cli:main"
