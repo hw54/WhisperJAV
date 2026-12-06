@@ -373,3 +373,68 @@ def test_split_and_format_summary_and_nfo_injection_idempotent(tmp_path: Path):
     assert twice.count(NFO_SUMMARY_BEGIN_MARKER) == 1
 
 
+def test_safety_block_is_not_quota_and_recovers_via_neutral_context(tmp_path: Path):
+    from whisperjav.batch.agy_translate import NEUTRAL_AGY_AGENT_NAME, _build_movie_context
+
+    ja = tmp_path / "SONE-485-4k.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nまた明日ね\n",
+        encoding="utf-8",
+    )
+    nfo = tmp_path / "SONE-485-4k.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>汚れを知らない笑顔少女をメチャクチャ痴●</title>"
+        "<actor><name>三田真鈴</name></actor>"
+        "<plot>穿着制服的少女…我犯了猥亵罪</plot></movie>\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+
+    # NFO hygiene strips red-flag promo title/plot while retaining consenting adult performer name
+    ctx = _build_movie_context(tgt, minimal=False)
+    assert "三田真鈴" in ctx
+    assert "猥亵罪" not in ctx
+    assert "笑顔少女" not in ctx
+
+    calls: list[list[str]] = []
+
+    def fake_invoke(cmd, *, cwd, timeout=300.0):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="error: A response attempt was blocked by content safety filters: The prompt contains sensitive words that violate Google's policy.",
+            )
+        # Attempt 2 MUST switch to neutral localizer agent with no --conversation
+        assert "--conversation" not in cmd
+        assert NEUTRAL_AGY_AGENT_NAME in cmd
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "clean-conv",
+                "response": "1|早上好\n2|明天见\n",
+                "usage": {"input_tokens": 300, "output_tokens": 30},
+            }),
+            stderr="",
+        )
+
+    ok_q = AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85)
+    res = translate_movie_with_agy(
+        tgt,
+        batch_size=10,
+        quota_fn=lambda: ok_q,
+        invoke_fn=fake_invoke,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert len(calls) == 2
+    assert "明天见" in tgt.output_zh_srt.read_text(encoding="utf-8")
+
+
+

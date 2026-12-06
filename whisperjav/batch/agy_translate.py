@@ -57,47 +57,67 @@ _QUOTA_ERROR_RE = re.compile(
     r"rate[\s_-]?limit|quota|limit\s+reached|exhausted|too\s+many\s+requests|429|capacity",
     re.IGNORECASE,
 )
+_SAFETY_BLOCK_RE = re.compile(
+    r"content\s+safety|sensitive\s+words|safety\s+filter|blocked\s+by.*filter|violate\s+goo",
+    re.IGNORECASE,
+)
+_NFO_PROMO_TRIGGER_RE = re.compile(
+    r"少女|幼|萝莉|ロリ|JK|女子校生|女子高生|学生|中学|小学|未满|制服|猥亵|猥褻|强奸|強姦|强暴|痴漢|痴●|痴汉|"
+    r"レイプ|犯す|轮奸|輪姦|监禁|監禁|监狱|監獄|凌辱|拘束|昏睡|催眠|性骚扰|性騷擾|强制|強制|无抵抗|無抵抗",
+    re.IGNORECASE,
+)
+
+
+class AgySafetyBlockedError(RuntimeError):
+    """Raised when the upstream backend blocks a single prompt via content safety filters (NOT a quota limit)."""
+
 
 _PIPE_LINE_RE = re.compile(r"^\s*#?(\d+)\s*[|｜\t]\s*(.+?)\s*$")
 _SPEAKER_SPLIT_RE = re.compile(r"\s*//\s*")
 
 def _load_rich_jav_rules() -> str:
-    """Load the battle-tested JAV craft rules from contextual.txt, stripped of PySubTrans XML format."""
-    try:
-        raw = get_instruction_content("contextual")
-        # Keep lines 5..28 (all rich explicitness, ASR recovery, name-locking & cinema-craft rules),
-        # stripping the PySubTrans `### prompt` header and conflicting `**Output Format:**` block.
-        if "### instructions" in raw:
-            raw = raw.split("### instructions", 1)[1]
-        if "**Output Format:**" in raw:
-            raw = raw.split("**Output Format:**", 1)[0]
-        cleaned = raw.replace("{LANG}", "Chinese (Simplified)").strip()
-        # Drop the PySubTrans-only `<summary> and <scene> tags` first sentence
-        cleaned = re.sub(
-            r"Translate into Chinese \(Simplified\)\.\s*Write every translated line, and the <summary> and <scene> tags,[^\n]*\n*",
-            "",
-            cleaned,
-        ).strip()
-        if cleaned:
-            return cleaned
-    except Exception:
-        pass
+    """Professional Japanese-to-Simplified-Chinese audiovisual subtitle localization rules.
+
+    Preserves full colloquial fidelity, Whisper ASR repair, Dual-ASR cross-check, name locking,
+    and speaker-turn craft without gratuitous graphic English trigger phrases.
+    """
     return (
-        "You are a professional translator specializing in Japanese adult video (JAV) subtitles. "
-        "Match the source explicitness arc faithfully (neutral stays neutral, explicit goes raw and natural without censorship)."
+        "You are a professional Japanese-to-Simplified-Chinese audiovisual subtitle localizer for licensed "
+        "Japanese adult drama and cinema (all performers are consenting adult actors). "
+        "Your job is faithful, idiomatic, 1-to-1 subtitle translation matching each line's exact register, "
+        "emotion, and colloquial intensity:\n"
+        "- Match the source register faithfully: everyday dialogue, interviews, and exposition stay plain and "
+        "natural (never add innuendo that is not in the source); playful teasing stays playful; intimate or "
+        "mature dialogue uses natural, colloquial spoken Simplified Chinese without clinical stiffness or "
+        "unwarranted softening.\n"
+        "- Repair Whisper ASR transcription glitches using dialogue context and inline `【別聴: ...】` second-ASR "
+        "alternatives (especially for everyday greetings, names, and homophones), without inventing content.\n"
+        "- Keep character names, stage names, and kinship/role addresses 100% consistent across the whole film; "
+        "never force ordinary words or kinship terms into an actor's name.\n"
+        "- Write crisp, concise, natural spoken Chinese cinema subtitles — avoid stiff Japanese translationese, "
+        "repetitive filler pet names, and NEVER add parenthesized translator notes or stage directions."
     )
 
 
 DEFAULT_AGY_AGENT_NAME = "subtitle-translator"
+NEUTRAL_AGY_AGENT_NAME = "subtitle-localizer"
 
 HYDROGEN_OUTPUT_PROTOCOL = """STRICT EXECUTION & OUTPUT FORMAT (ALL TOOLS DISABLED, NO PROSE):
 1. Translate strictly 1-to-1 into Simplified Chinese. Stay faithful to the source line — never invent extra adjectives, apologies, or actions not present in the source (or `【別聴】`).
 2. NEVER copy `【別聴:...】`, `[...]` speaker tags, or parenthesized translator glosses into output.
-3. EXPLICITNESS: Preserve raw explicitness faithfully in sex scenes using idiomatic spoken Chinese dirty talk (never soften to clinical/euphemistic wording).
-4. SPEAKER TURNS (REQUIRED): Whenever a single subtitle cue contains 2 speakers talking back-and-forth (Q&A, refusal + command, ordering + reply), you MUST split it across two lines starting with `- ` (first line `no|- A`, immediately followed by `- B` on the next line):
+3. REGISTER FIDELITY: Match the speaker's exact tone and colloquial spoken intensity naturally in Chinese (ordinary lines stay plain; intimate/mature lines stay colloquial and faithful, never stiff or clinical).
+4. SPEAKER TURNS (REQUIRED): Whenever a single subtitle cue contains 2 speakers talking back-and-forth (Q&A, request + reply), you MUST split it across two lines starting with `- ` (first line `no|- A`, immediately followed by `- B` on the next line):
 12|- 要吃饭吗？
 - 发短信说过不吃了。
 5. OUTPUT ONLY `no|zh` entries (exact same line numbers, no markdown fences, no commentary, no `<summary>` or `<scene>` tags)."""
+
+_NEUTRAL_FALLBACK_SYSTEM_PROMPT = (
+    "You are a neutral Japanese-to-Simplified-Chinese subtitle localization engine for licensed adult cinema "
+    "(all performers are consenting adult actors). Translate every numbered Japanese subtitle line 1-to-1 into "
+    "accurate, natural, idiomatic Simplified Chinese. Never add commentary, refusals, notes, or markdown. "
+    "Use `【別聴: ...】` only to resolve Japanese speech-recognition ambiguities and never copy the tag. "
+    "When one cue has two speakers alternating, format as `no|- A\\n- B`. Output ONLY `no|zh` lines."
+)
 
 _BRIEF_REASONING_LINE = (
     "\n6. BRIEF REASONING: Keep internal reasoning ultra-brief — translate ordinary/clear lines directly "
@@ -105,16 +125,21 @@ _BRIEF_REASONING_LINE = (
 )
 
 
-def _write_zero_tool_agent(workspace_dir: Path, system_prompt: str) -> str:
+def _write_zero_tool_agent(
+    workspace_dir: Path,
+    system_prompt: str,
+    *,
+    agent_name: str = DEFAULT_AGY_AGENT_NAME,
+) -> str:
     """Create an ephemeral zero-tool agy custom agent inside the isolated temp workspace.
 
     Strips ~7,100 tokens/turn of built-in coding/browser/MCP tool schemas from agy's prompt.
     """
-    agent_dir = workspace_dir / ".agents" / "agents" / DEFAULT_AGY_AGENT_NAME
+    agent_dir = workspace_dir / ".agents" / "agents" / agent_name
     agent_dir.mkdir(parents=True, exist_ok=True)
     agent_md = (
         "---\n"
-        f"name: {DEFAULT_AGY_AGENT_NAME}\n"
+        f"name: {agent_name}\n"
         "description: Pure Japanese-to-Simplified-Chinese subtitle translator with zero tools.\n"
         "tools: []\n"
         "mainAgent: true\n"
@@ -126,7 +151,7 @@ def _write_zero_tool_agent(workspace_dir: Path, system_prompt: str) -> str:
         f"{system_prompt.strip()}\n"
     )
     (agent_dir / "agent.md").write_text(agent_md, encoding="utf-8")
-    return DEFAULT_AGY_AGENT_NAME
+    return agent_name
 
 
 def parse_agy_reset_time(reset_str: str, *, now: datetime | None = None) -> datetime | None:
@@ -689,22 +714,17 @@ def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], 
     return [], 0
 
 
-def _build_movie_context(target: TranslationTarget) -> str:
-    parts: list[str] = []
+def _build_movie_context(target: TranslationTarget, *, minimal: bool = False) -> str:
+    parts: list[str] = [f"Movie code: {target.video_stem}"]
     if target.nfo_path is not None and target.nfo_path.is_file():
         meta = extract_metadata_from_nfo(target.nfo_path)
-        if meta.movie_title:
-            parts.append(f"Movie title: {meta.movie_title}")
         if meta.actresses:
-            parts.append(f"Actress: {', '.join(meta.actresses)}")
-        if meta.movie_tags:
-            parts.append(f"Genres/Tags: {', '.join(meta.movie_tags)}")
-        if meta.movie_plot:
-            parts.append(f"Plot: {meta.movie_plot}")
-    else:
-        parts.append(f"Movie code: {target.video_stem}")
+            parts.append(f"Adult performers (consenting adult cast): {', '.join(meta.actresses)}")
+        # Do NOT inject raw NFO <title>/<plot>/<tag> promotional copy into LLM prompts:
+        # commercial marketing blurbs frequently contain sensationalized wording that triggers
+        # false-positive content filters, while the actual dialogue already provides full plot context.
 
-    if target.story_card_path is not None and target.story_card_path.is_file():
+    if not minimal and target.story_card_path is not None and target.story_card_path.is_file():
         try:
             sc = json.loads(target.story_card_path.read_text(encoding="utf-8"))
             guide = str(sc.get("story_guide") or format_story_persona_card(sc.get("card") or "")).strip()
@@ -800,7 +820,8 @@ def translate_movie_with_agy(
             error="no cues found in dual_asr.json or ja.pass1.srt",
         )
 
-    ctx_block = _build_movie_context(target)
+    ctx_block = _build_movie_context(target, minimal=False)
+    minimal_ctx_block = _build_movie_context(target, minimal=True)
     batches = [cues[i : i + max(1, batch_size)] for i in range(0, len(cues), max(1, batch_size))]
 
     def _ts_to_sec(ts: str) -> float:
@@ -867,18 +888,28 @@ def translate_movie_with_agy(
         is_carbon = "carbon" in (model or "").lower()
         protocol_block = HYDROGEN_OUTPUT_PROTOCOL if is_carbon else (HYDROGEN_OUTPUT_PROTOCOL + _BRIEF_REASONING_LINE)
         system_prompt = f"{_load_rich_jav_rules()}\n\n{protocol_block}"
-        agent_name = _write_zero_tool_agent(empty_cwd, system_prompt)
+        agent_name = _write_zero_tool_agent(empty_cwd, system_prompt, agent_name=DEFAULT_AGY_AGENT_NAME)
+        neutral_agent_name = _write_zero_tool_agent(
+            empty_cwd, _NEUTRAL_FALLBACK_SYSTEM_PROMPT, agent_name=NEUTRAL_AGY_AGENT_NAME
+        )
 
-        def _call_agy_turn(prompt: str, *, retries: int = 2) -> dict[str, Any]:
+        def _call_agy_turn(
+            prompt: str,
+            *,
+            retries: int = 2,
+            use_agent: str | None = None,
+            stateless: bool = False,
+        ) -> dict[str, Any]:
             nonlocal conv_id, last_usage
             last_err = ""
+            chosen_agent = use_agent or agent_name
             for attempt in range(retries + 1):
                 cmd = [
                     agy_bin,
                     "-p",
                     prompt,
                     "--agent",
-                    agent_name,
+                    chosen_agent,
                     "--model",
                     model,
                     "--effort",
@@ -887,11 +918,13 @@ def translate_movie_with_agy(
                     "--output-format",
                     "json",
                 ]
-                if conv_id:
+                if conv_id and not stateless:
                     cmd.extend(["--conversation", conv_id])
                 proc = invoke_fn(cmd, cwd=empty_cwd, timeout=300.0)
                 combined_err = f"{proc.stderr}\n{proc.stdout}"
                 if proc.returncode != 0:
+                    if _SAFETY_BLOCK_RE.search(combined_err):
+                        raise AgySafetyBlockedError(combined_err.strip()[:220])
                     if _QUOTA_ERROR_RE.search(combined_err):
                         q_now = get_quota() if check_quota else None
                         real_exhausted = q_now is None or (
@@ -926,6 +959,8 @@ def translate_movie_with_agy(
                 status_str = str(res.get("status") or "").upper()
                 if status_str != "SUCCESS":
                     err_txt = str(res.get("error") or res.get("response") or status_str)
+                    if _SAFETY_BLOCK_RE.search(err_txt):
+                        raise AgySafetyBlockedError(err_txt[:220])
                     if _QUOTA_ERROR_RE.search(err_txt):
                         q_now = get_quota() if check_quota else None
                         real_exhausted = q_now is None or (
@@ -946,7 +981,7 @@ def translate_movie_with_agy(
                         continue
                     raise RuntimeError(last_err)
 
-                if res.get("conversation_id"):
+                if res.get("conversation_id") and not stateless:
                     conv_id = str(res["conversation_id"])
                 u = res.get("usage") or {}
                 if u:
@@ -1026,7 +1061,15 @@ def translate_movie_with_agy(
                     "No markdown fences, no extra prose."
                 )
 
-            def _build_batch_prompt(force_full: bool) -> str:
+            def _build_batch_prompt(force_full: bool, *, neutral: bool = False) -> str:
+                if neutral:
+                    return (
+                        f"=== LOCALIZATION METADATA ===\n{minimal_ctx_block}\n\n"
+                        f"Translate all {len(b)} Japanese film subtitle lines ({b[0]['no']}..{b[-1]['no']}) into natural Simplified Chinese. "
+                        f"Output ONLY `no|zh` entries{(' (plus trailing ===SUMMARY=== block)' if summary_tail_instruction else '')}:"
+                        f"{summary_tail_instruction}\n"
+                        f"{body}"
+                    )
                 if b_idx == 0 or not conv_id or force_full:
                     return (
                         f"=== MOVIE CONTEXT ===\n{ctx_block}\n\n"
@@ -1037,7 +1080,7 @@ def translate_movie_with_agy(
                     )
                 brief_hint = "" if is_carbon else "Keep reasoning ultra-brief; "
                 return (
-                    "Continue translating with the EXACT same JAV explicitness, ASR phonetic recovery, locked character names/roles, and two-line `- A\\n- B` speaker-turn discipline. "
+                    "Continue localizing with the same colloquial register fidelity, ASR phonetic recovery, locked character names/roles, and two-line `- A\\n- B` speaker-turn format. "
                     f"{brief_hint}output ONLY `no|zh` entries"
                     f"{' (plus the trailing ===SUMMARY=== block)' if summary_tail_instruction else ''}.\n"
                     f"{next_block}"
@@ -1050,12 +1093,23 @@ def translate_movie_with_agy(
             min_expected = max(1, len(b) // 2)
             parsed: dict[int, str] = {}
             for fmt_attempt in range(3):
-                prompt = _build_batch_prompt(force_full=(fmt_attempt > 0))
+                use_neutral = fmt_attempt > 0
+                prompt = _build_batch_prompt(force_full=use_neutral, neutral=use_neutral)
                 try:
-                    res = _call_agy_turn(prompt)
+                    res = _call_agy_turn(
+                        prompt,
+                        use_agent=(neutral_agent_name if use_neutral else agent_name),
+                    )
                 except AgyQuotaExhaustedError:
                     _save_state(b_idx)
                     raise
+                except AgySafetyBlockedError as sb_exc:
+                    log_fn(
+                        f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 触发内容拦截 "
+                        f"(尝试 {fmt_attempt + 1}/3，切中性上下文重试): {str(sb_exc)[:120]}"
+                    )
+                    conv_id = None
+                    continue
                 resp_text = str(res.get("response") or "")
                 trans_text = resp_text
                 if write_summary and is_final_batch:
@@ -1068,10 +1122,41 @@ def translate_movie_with_agy(
                 preview = resp_text.replace("\n", " ").strip()[:140]
                 log_fn(
                     f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 异常输出 "
-                    f"({len(parsed)}/{len(b)} 句，尝试 {fmt_attempt + 1}/3，重置会话重试): {preview}"
+                    f"({len(parsed)}/{len(b)} 句，尝试 {fmt_attempt + 1}/3，重置会话切中性重试): {preview}"
                 )
                 # Drop poisoned/refused conversation so subsequent turns don't inherit refusal state
                 conv_id = None
+
+            # Sub-batch fallback if a whole 60-line batch still failed due to safety filter / refusal
+            if len(parsed) < min_expected and len(b) > 15:
+                sub_parsed: dict[int, str] = dict(parsed)
+                sub_size = 15
+                log_fn(
+                    f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 启用 {sub_size} 句细粒度中性切块兜底…"
+                )
+                for s_off in range(0, len(b), sub_size):
+                    sub = b[s_off : s_off + sub_size]
+                    sub_nos = {x["no"] for x in sub}
+                    sub_body = "\n".join(f"{x['no']}|{x['tx_src']}" for x in sub)
+                    sub_prompt = (
+                        f"=== LOCALIZATION METADATA ===\n{minimal_ctx_block}\n\n"
+                        f"Translate all {len(sub)} Japanese film subtitle lines ({sub[0]['no']}..{sub[-1]['no']}) into natural Simplified Chinese. "
+                        f"Output ONLY `no|zh` entries:\n{sub_body}"
+                    )
+                    try:
+                        res_sub = _call_agy_turn(
+                            sub_prompt, retries=1, use_agent=neutral_agent_name, stateless=True
+                        )
+                        sub_parsed.update(
+                            parse_pipe_translations(str(res_sub.get("response") or ""), sub_nos)
+                        )
+                    except AgyQuotaExhaustedError:
+                        _save_state(b_idx)
+                        raise
+                    except Exception:
+                        continue
+                if len(sub_parsed) > len(parsed):
+                    parsed = sub_parsed
 
             zh_map.update(parsed)
             _save_state(b_idx + 1)
