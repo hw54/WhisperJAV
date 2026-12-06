@@ -145,6 +145,8 @@ python -m whisperjav.batch.agy_translate \
 |---|---|---|
 | `--model` / `--effort` | `gemini-4-neon-low` / `low` | 自动对齐模型后缀与 effort；内部使用临时零工具自定义 agent（`tools: []`），裁掉 ~7,100 token/轮工具底座 |
 | `--batch-size` | `60` | 每轮翻译句数（推荐 `60` 平衡质量与缓存命中；极速省额可用 `110`） |
+| `--workers` | `12` | 并行 `agy` 翻译并发数（瓶颈在远端推理耗时而非本机算力，默认 `12`，可按需设 `10–20`；内置共享限额缓存与瞬时 429 退避，主线程统一管理断点与 NAS 批量写回） |
+| `--dual-asr-only` / `--no-dual-asr-only` | 关闭 | 仅拉取并翻译存在 `.dual_asr.json` 的影片（全库跑 `AV/` 根目录时必开，避免误翻旧版单 ASR） |
 | `--upgrade-deepseek` / `--no-upgrade-deepseek` | 开启 | 存在 `.dual_asr.json` 且无 `.agy_meta.json` 时，自动重翻覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak` |
 | `--write-summary` / `--no-write-summary` | 开启 | 尾轮顺手生成面向 RAG 的极简纯文本 `<片名>.summary.txt`（剧情总览 + 检索要素 + 精准分场时间轴，零额外轮次） |
 | `--update-nfo` / `--no-update-nfo` | 开启 | 白天写回 NAS 时同步幂等追加到 `<片名>.nfo` 的 `<plot>` 末尾（保留原简介，夜间静音窗内零触碰 NAS） |

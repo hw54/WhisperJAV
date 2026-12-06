@@ -894,6 +894,17 @@ def translate_movie_with_agy(
                 if proc.returncode != 0:
                     if _QUOTA_ERROR_RE.search(combined_err):
                         q_now = get_quota() if check_quota else None
+                        real_exhausted = q_now is None or (
+                            q_now.check_limits(
+                                model,
+                                min_five_hour_pct=min_five_hour_pct,
+                                min_weekly_pct=min_weekly_pct,
+                            )
+                            is not None
+                        )
+                        if not real_exhausted and attempt < retries:
+                            time.sleep(8.0 * (attempt + 1))
+                            continue
                         raise AgyQuotaExhaustedError(
                             f"agy 触发限额/限流保护：{combined_err.strip()[:200]}", quota=q_now
                         )
@@ -917,6 +928,17 @@ def translate_movie_with_agy(
                     err_txt = str(res.get("error") or res.get("response") or status_str)
                     if _QUOTA_ERROR_RE.search(err_txt):
                         q_now = get_quota() if check_quota else None
+                        real_exhausted = q_now is None or (
+                            q_now.check_limits(
+                                model,
+                                min_five_hour_pct=min_five_hour_pct,
+                                min_weekly_pct=min_weekly_pct,
+                            )
+                            is not None
+                        )
+                        if not real_exhausted and attempt < retries:
+                            time.sleep(8.0 * (attempt + 1))
+                            continue
                         raise AgyQuotaExhaustedError(f"agy 限额耗尽：{err_txt[:200]}", quota=q_now)
                     last_err = f"agy status={status_str}: {err_txt[:200]}"
                     if attempt < retries:

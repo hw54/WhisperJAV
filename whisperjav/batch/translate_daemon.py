@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -35,11 +38,13 @@ from .nfo import find_nfo_for_video
 from .staging import QuietWindow, _atomic_copy_file
 
 DEFAULT_TX_STAGING_SUBDIR = "whisperjav_staging_tx"
+DEFAULT_TX_WORKERS = 12
 DEFAULT_TX_HEARTBEAT_EVERY = 30
 DEFAULT_TX_WRITEBACK_BATCH = 30
 DEFAULT_TX_POLL_INTERVAL_SEC = 1800.0  # 30 min daytime NAS poll when idle
 DEFAULT_QUOTA_RESUME_MARGIN_SEC = 120.0
 DEFAULT_QUOTA_RECHECK_SEC = 300.0
+DEFAULT_QUOTA_CACHE_TTL_SEC = 45.0
 DEFAULT_PRE_QUIET_PULL_MINUTES = 15
 
 
@@ -54,6 +59,22 @@ def default_tx_staging_dir(env: Mapping[str, str] | None = None) -> Path:
 def _tx_item_id(nas_dir: Path, video_stem: str) -> str:
     key = f"{nas_dir.resolve()}::{video_stem}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+_YEAR_DIR_RE = re.compile(r"^(?:19|20)\d{2}$")
+
+
+def _resolve_actress_name(root: Path, parent: Path) -> str:
+    """Resolve actress folder name whether `root` is an actress folder or a parent archive (e.g. `AV/`)."""
+    try:
+        rel = parent.relative_to(root).parts
+    except ValueError:
+        return root.name
+    if len(rel) >= 3 and not _YEAR_DIR_RE.match(rel[0]):
+        if rel[0] in ("A已引退", "已引退") and len(rel) >= 4 and not _YEAR_DIR_RE.match(rel[1]):
+            return rel[1]
+        return rel[0]
+    return root.name
 
 
 @dataclass
@@ -201,6 +222,8 @@ class StagedTranslationDaemon:
         batch_size: int = DEFAULT_BATCH_SIZE,
         upgrade_deepseek: bool = True,
         overwrite: bool = False,
+        dual_asr_only: bool = False,
+        workers: int = DEFAULT_TX_WORKERS,
         write_summary: bool = True,
         update_nfo: bool = True,
         min_five_hour_pct: int = DEFAULT_MIN_FIVE_HOUR_PCT,
@@ -230,6 +253,8 @@ class StagedTranslationDaemon:
         self.batch_size = max(1, int(batch_size))
         self.upgrade_deepseek = bool(upgrade_deepseek)
         self.overwrite = bool(overwrite)
+        self.dual_asr_only = bool(dual_asr_only)
+        self.workers = max(1, int(workers))
         self.write_summary = bool(write_summary)
         self.update_nfo = bool(update_nfo)
         self.min_five_hour_pct = int(min_five_hour_pct)
@@ -243,7 +268,11 @@ class StagedTranslationDaemon:
         self.once = bool(once)
         self.on_event_hook = on_event_hook
         self.on_event = on_event
-        self.quota_fn = quota_fn or (lambda: fetch_agy_quota(self.agy_bin))
+        self._raw_quota_fn = quota_fn or (lambda: fetch_agy_quota(self.agy_bin))
+        self._quota_lock = threading.Lock()
+        self._quota_cache_ts = 0.0
+        self._quota_cache_val: AgyQuota | None = None
+        self.quota_fn = self._cached_quota_fn if quota_fn is None else quota_fn
         self.translate_fn = translate_fn
         self.now_fn = now_fn or (lambda: datetime.now().astimezone())
         self.sleep_fn = sleep_fn
@@ -252,6 +281,17 @@ class StagedTranslationDaemon:
         self._in_quiet_state = False
         self._did_pre_quiet_pull_date: str | None = None
         self._last_quota: AgyQuota | None = None
+
+    def _cached_quota_fn(self) -> AgyQuota | None:
+        now_m = time.monotonic()
+        with self._quota_lock:
+            if self._quota_cache_val is not None and (now_m - self._quota_cache_ts) < DEFAULT_QUOTA_CACHE_TTL_SEC:
+                return self._quota_cache_val
+            q = self._raw_quota_fn()
+            if q is not None:
+                self._quota_cache_val = q
+                self._quota_cache_ts = time.monotonic()
+            return q
 
     def _now(self) -> datetime:
         dt = self.now_fn()
@@ -402,23 +442,26 @@ class StagedTranslationDaemon:
                 continue
 
             by_key: dict[tuple[Path, str], dict[str, Path | None]] = {}
-            for child in sorted(root.rglob("*")):
-                if not child.is_file():
-                    continue
-                name = child.name
-                if name.endswith(DEFAULT_DUAL_ASR_NAS_SUFFIX):
-                    stem = name[: -len(DEFAULT_DUAL_ASR_NAS_SUFFIX)]
-                    by_key.setdefault((child.parent, stem), {"dual": None, "ja": None})["dual"] = child
-                elif name.endswith(".ja.pass1.srt"):
-                    stem = name[: -len(".ja.pass1.srt")]
-                    by_key.setdefault((child.parent, stem), {"dual": None, "ja": None})["ja"] = child
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if not d.startswith(".whisperjav") and d != "raw_subs"
+                ]
+                dp = Path(dirpath)
+                for name in sorted(filenames):
+                    if name.endswith(DEFAULT_DUAL_ASR_NAS_SUFFIX):
+                        stem = name[: -len(DEFAULT_DUAL_ASR_NAS_SUFFIX)]
+                        by_key.setdefault((dp, stem), {"dual": None, "ja": None})["dual"] = dp / name
+                    elif name.endswith(".ja.pass1.srt"):
+                        stem = name[: -len(".ja.pass1.srt")]
+                        by_key.setdefault((dp, stem), {"dual": None, "ja": None})["ja"] = dp / name
 
             for (parent, stem), rec in sorted(by_key.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
                 if self._is_quiet():
                     break
                 dual_p = rec["dual"]
                 ja_p = rec["ja"]
-                if dual_p is None and ja_p is None:
+                if dual_p is None and (self.dual_asr_only or ja_p is None):
                     continue
 
                 nas_zh = parent / f"{stem}.ja.pass1.chinese.srt"
@@ -471,6 +514,7 @@ class StagedTranslationDaemon:
                     self.log(f"[Tx-Pull] 拉取失败跳过 {stem}: {exc}")
                     continue
 
+                actress_name = _resolve_actress_name(root, parent)
                 local_zh = local_dir / f"{stem}.ja.pass1.chinese.srt"
                 local_meta = local_dir / f"{stem}.ja.pass1.chinese.srt.agy_meta.json"
                 nas_summary = parent / f"{stem}.summary.txt"
@@ -478,7 +522,7 @@ class StagedTranslationDaemon:
                 manifest.items[item_id] = StagedTxItem(
                     item_id=item_id,
                     root=str(root),
-                    actress=root.name,
+                    actress=actress_name,
                     video_stem=stem,
                     source_kind="dual_asr" if dual_p is not None else "single_asr",
                     is_deepseek_upgrade=is_upgrade,
@@ -500,8 +544,8 @@ class StagedTranslationDaemon:
                 pulled += 1
                 if is_upgrade:
                     upgrades += 1
-                if root.name not in actresses_touched:
-                    actresses_touched.append(root.name)
+                if actress_name not in actresses_touched:
+                    actresses_touched.append(actress_name)
 
         if pulled > 0:
             manifest.pull_batches_total += 1
@@ -634,7 +678,13 @@ class StagedTranslationDaemon:
                 },
             )
 
-    def _should_flush_writeback_now(self, manifest: TxManifest, just_finished_actress: str) -> str | None:
+    def _should_flush_writeback_now(
+        self,
+        manifest: TxManifest,
+        just_finished_actress: str,
+        *,
+        in_flight_ids: set[str] | None = None,
+    ) -> str | None:
         if self._is_quiet():
             return None
         translated = [it for it in manifest.items.values() if it.status == "translated"]
@@ -642,14 +692,17 @@ class StagedTranslationDaemon:
             return None
         if len(translated) >= self.writeback_batch_size:
             return f"batch_threshold_{self.writeback_batch_size}"
-        # Flush when an actress directory has no remaining staged items
-        act_staged = sum(
-            1 for it in manifest.items.values() if it.actress == just_finished_actress and it.status == "staged"
+        in_flight = in_flight_ids or set()
+        # Flush when an actress directory has no remaining staged or in-flight items
+        act_remaining = sum(
+            1
+            for it in manifest.items.values()
+            if it.actress == just_finished_actress and (it.status == "staged" or it.item_id in in_flight)
         )
-        if act_staged == 0:
+        if act_remaining == 0:
             return f"actress_batch_{just_finished_actress}"
-        # Flush if entire local staged queue is now empty
-        if not any(it.status == "staged" for it in manifest.items.values()):
+        # Flush if entire local staged queue is now empty and nothing in-flight
+        if not in_flight and not any(it.status == "staged" for it in manifest.items.values()):
             return "queue_drained"
         return None
 
@@ -703,12 +756,21 @@ class StagedTranslationDaemon:
         if not self._is_quiet():
             self.flush_writebacks_to_nas(manifest, reason="pre_quota_sleep")
 
-        quota = exc.quota or self.quota_fn()
+        quota = exc.quota or self._raw_quota_fn()
         self._last_quota = quota
         now = self._now()
         reset_str = ""
         is_weekly = False
+        is_real_exhausted = True
         if quota is not None:
+            is_real_exhausted = (
+                quota.check_limits(
+                    self.model,
+                    min_five_hour_pct=self.min_five_hour_pct,
+                    min_weekly_pct=self.min_weekly_pct,
+                )
+                is not None
+            )
             fh, fh_r, wk, wk_r = quota.bucket_for_model(self.model)
             if wk is not None and wk <= self.min_weekly_pct:
                 reset_str = wk_r
@@ -716,14 +778,19 @@ class StagedTranslationDaemon:
             else:
                 reset_str = fh_r
 
-        reset_dt = parse_agy_reset_time(reset_str, now=now)
-        if reset_dt is not None and reset_dt > now:
-            wake_dt = reset_dt + timedelta(seconds=self.quota_resume_margin_sec)
-            wait_sec = max(self.quota_recheck_sec, (wake_dt - now).total_seconds())
-        else:
-            # Fallback if reset timestamp couldn't be parsed: check periodically (30m)
-            wait_sec = max(self.quota_recheck_sec, 1800.0)
+        if not is_real_exhausted:
+            # Transient burst RPM/429 while official quota still has headroom -> brief cooldown instead of 5h sleep
+            wait_sec = min(180.0, max(30.0, self.quota_recheck_sec / 2.0))
             wake_dt = now + timedelta(seconds=wait_sec)
+        else:
+            reset_dt = parse_agy_reset_time(reset_str, now=now)
+            if reset_dt is not None and reset_dt > now:
+                wake_dt = reset_dt + timedelta(seconds=self.quota_resume_margin_sec)
+                wait_sec = max(self.quota_recheck_sec, (wake_dt - now).total_seconds())
+            else:
+                # Fallback if reset timestamp couldn't be parsed: check periodically (30m)
+                wait_sec = max(self.quota_recheck_sec, 1800.0)
+                wake_dt = now + timedelta(seconds=wait_sec)
 
         resume_at = wake_dt.strftime("%Y-%m-%d %H:%M")
         self.log(
@@ -771,14 +838,145 @@ class StagedTranslationDaemon:
         self.log("[Tx-Quota] ▶️ 限额已恢复，自动继续翻译任务")
         self._emit_event("tx_quota_resume", manifest, quota=self._last_quota)
 
-    def _next_staged_item(self, manifest: TxManifest) -> StagedTxItem | None:
-        staged = [it for it in manifest.items.values() if it.status == "staged"]
+    def _next_staged_items(
+        self,
+        manifest: TxManifest,
+        *,
+        limit: int = 1,
+        exclude_ids: set[str] | None = None,
+    ) -> list[StagedTxItem]:
+        excl = exclude_ids or set()
+        staged = [it for it in manifest.items.values() if it.status == "staged" and it.item_id not in excl]
         if not staged:
-            return None
-        # Respect root order first, then video_stem
+            return []
+        # Respect root order first, then actress name, then video_stem
         root_rank = {str(r): i for i, r in enumerate(self.roots)}
-        staged.sort(key=lambda it: (root_rank.get(it.root, 9999), it.video_stem))
-        return staged[0]
+        staged.sort(key=lambda it: (root_rank.get(it.root, 9999), it.actress, it.video_stem))
+        return staged[: max(1, limit)]
+
+    def _next_staged_item(self, manifest: TxManifest) -> StagedTxItem | None:
+        items = self._next_staged_items(manifest, limit=1)
+        return items[0] if items else None
+
+    def _make_target(self, item: StagedTxItem) -> TranslationTarget:
+        return TranslationTarget(
+            video_stem=item.video_stem,
+            source_kind=item.source_kind,
+            dual_asr_path=Path(item.local_dual_asr) if item.local_dual_asr else None,
+            ja_srt_path=Path(item.local_ja_srt) if item.local_ja_srt else None,
+            nfo_path=Path(item.local_nfo) if item.local_nfo else None,
+            output_zh_srt=Path(item.local_zh_srt),
+            story_card_path=Path(item.local_story_card) if item.local_story_card else None,
+        )
+
+    def _invoke_single_item(self, item: StagedTxItem) -> MovieTranslationResult:
+        tgt = self._make_target(item)
+        self.log(
+            f"[Tx-Daemon] 开始翻译：{item.actress} / {item.video_stem} "
+            f"(source={item.source_kind}, upgrade={item.is_deepseek_upgrade})"
+        )
+        return self.translate_fn(
+            tgt,
+            agy_bin=self.agy_bin,
+            model=self.model,
+            effort=self.effort,
+            batch_size=self.batch_size,
+            write_summary=self.write_summary,
+            update_nfo=False,
+            min_five_hour_pct=self.min_five_hour_pct,
+            min_weekly_pct=self.min_weekly_pct,
+            quota_fn=self.quota_fn,
+            log_fn=self.log,
+        )
+
+    def _record_item_result(
+        self,
+        manifest: TxManifest,
+        item: StagedTxItem,
+        res: MovieTranslationResult,
+        *,
+        in_flight_ids: set[str] | None = None,
+    ) -> None:
+        if res.status != "ok":
+            item.status = "failed"
+            item.error = res.error or f"status={res.status}"
+            manifest.save(self.manifest_path)
+            return
+
+        item.status = "translated"
+        item.total_cues = res.total_cues
+        item.elapsed_sec = res.elapsed_sec
+        item.uncached_input_tokens = res.uncached_input_tokens
+        item.cache_read_tokens = res.cache_read_tokens
+        item.output_tokens = res.output_tokens
+        item.thinking_tokens = res.thinking_tokens
+        item.nominal_usd = res.nominal_usd
+        item.nominal_cny = res.nominal_cny
+        item.error = None
+        manifest.videos_since_last_heartbeat += 1
+        if res.quota_after:
+            self._last_quota = AgyQuota(**{k: v for k, v in res.quota_after.items() if k in AgyQuota.__dataclass_fields__})
+        manifest.save(self.manifest_path)
+
+        if self.heartbeat_every_videos > 0 and manifest.videos_since_last_heartbeat >= self.heartbeat_every_videos:
+            done_n = manifest.videos_since_last_heartbeat
+            if self._emit_event(
+                "tx_progress_milestone",
+                manifest,
+                detail={
+                    "completed_since_last": done_n,
+                    "last_video": item.video_stem,
+                    "last_actress": item.actress,
+                },
+            ):
+                manifest.videos_since_last_heartbeat = 0
+                manifest.save(self.manifest_path)
+
+        flush_reason = self._should_flush_writeback_now(manifest, item.actress, in_flight_ids=in_flight_ids)
+        if flush_reason:
+            self.flush_writebacks_to_nas(manifest, reason=flush_reason)
+
+    def _run_parallel_drain(self, manifest: TxManifest) -> AgyQuotaExhaustedError | None:
+        """Translate staged items using a bounded parallel pool; returns quota exception if hit."""
+        active: dict[Future[MovieTranslationResult], StagedTxItem] = {}
+        quota_exc: AgyQuotaExhaustedError | None = None
+
+        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="agy-tx") as pool:
+            while True:
+                self._handle_quiet_transitions(manifest)
+                if quota_exc is None:
+                    slots = self.workers - len(active)
+                    if slots > 0:
+                        in_flight_ids = {it.item_id for it in active.values()}
+                        next_items = self._next_staged_items(manifest, limit=slots, exclude_ids=in_flight_ids)
+                        for it in next_items:
+                            fut = pool.submit(self._invoke_single_item, it)
+                            active[fut] = it
+                if not active:
+                    break
+
+                done_futs, _ = futures_wait(list(active.keys()), timeout=30.0, return_when=FIRST_COMPLETED)
+                if not done_futs:
+                    continue
+
+                for fut in done_futs:
+                    it = active.pop(fut)
+                    in_flight_ids = {x.item_id for x in active.values()}
+                    try:
+                        res = fut.result()
+                    except AgyQuotaExhaustedError as qexc:
+                        if quota_exc is None:
+                            quota_exc = qexc
+                        continue
+                    except Exception as exc:
+                        self.log(f"[Tx-Daemon] ❌ {it.video_stem} 翻译失败：{exc}")
+                        it.status = "failed"
+                        it.error = str(exc)
+                        manifest.save(self.manifest_path)
+                        continue
+                    self._record_item_result(manifest, it, res, in_flight_ids=in_flight_ids)
+
+        return quota_exc
 
     def run(self) -> int:
         self.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -786,17 +984,18 @@ class StagedTranslationDaemon:
         self._last_quota = self.quota_fn()
 
         self.log(
-            f"[Tx-Daemon] 启动独立翻译批处理 | 模型={self.model} (bs={self.batch_size}, effort={self.effort}) | "
-            f"监控目录={len(self.roots)} | 静音窗={self.quiet_window or '无'} | "
+            f"[Tx-Daemon] 启动独立翻译批处理 | 模型={self.model} (bs={self.batch_size}, effort={self.effort}, workers={self.workers}) | "
+            f"监控目录={len(self.roots)} | 仅DualASR={self.dual_asr_only} | 静音窗={self.quiet_window or '无'} | "
             f"写回批次={self.writeback_batch_size} | 心跳=每 {self.heartbeat_every_videos} 部 | "
             f"自动升级旧DeepSeek={self.upgrade_deepseek} | 摘要双写={self.write_summary}(NFO={self.update_nfo})"
         )
 
-        # Initial daytime flush & pull
+        # Initial daytime flush & pull (if local staged backlog already exists, resume immediately without waiting on SMB scan)
         self._handle_quiet_transitions(manifest)
         if not self._is_quiet():
             self.flush_writebacks_to_nas(manifest, reason="startup_flush")
-            self.pull_batch_from_nas(manifest, reason="startup_pull")
+            if not any(it.status == "staged" for it in manifest.items.values()):
+                self.pull_batch_from_nas(manifest, reason="startup_pull")
 
         while True:
             self._handle_quiet_transitions(manifest)
@@ -819,34 +1018,23 @@ class StagedTranslationDaemon:
                         self.pull_batch_from_nas(manifest, reason="periodic_poll")
                 continue
 
-            tgt = TranslationTarget(
-                video_stem=item.video_stem,
-                source_kind=item.source_kind,
-                dual_asr_path=Path(item.local_dual_asr) if item.local_dual_asr else None,
-                ja_srt_path=Path(item.local_ja_srt) if item.local_ja_srt else None,
-                nfo_path=Path(item.local_nfo) if item.local_nfo else None,
-                output_zh_srt=Path(item.local_zh_srt),
-                story_card_path=Path(item.local_story_card) if item.local_story_card else None,
-            )
+            if self.workers > 1:
+                qexc = self._run_parallel_drain(manifest)
+                if qexc is not None:
+                    if self.once:
+                        self.log(f"[Tx-Daemon] ⛔ --once 模式下触及限额，已保存断点退出：{qexc}")
+                        self._emit_event(
+                            "tx_quota_pause",
+                            manifest,
+                            detail={"reason": str(qexc), "once_exit": True},
+                            quota=qexc.quota,
+                        )
+                        return 0
+                    self._sleep_until_quota_reset(manifest, qexc)
+                continue
 
-            self.log(
-                f"[Tx-Daemon] 开始翻译：{item.actress} / {item.video_stem} "
-                f"(source={item.source_kind}, upgrade={item.is_deepseek_upgrade})"
-            )
             try:
-                res = self.translate_fn(
-                    tgt,
-                    agy_bin=self.agy_bin,
-                    model=self.model,
-                    effort=self.effort,
-                    batch_size=self.batch_size,
-                    write_summary=self.write_summary,
-                    update_nfo=False,
-                    min_five_hour_pct=self.min_five_hour_pct,
-                    min_weekly_pct=self.min_weekly_pct,
-                    quota_fn=self.quota_fn,
-                    log_fn=self.log,
-                )
+                res = self._invoke_single_item(item)
             except AgyQuotaExhaustedError as qexc:
                 if self.once:
                     self.log(f"[Tx-Daemon] ⛔ --once 模式下触及限额，已保存断点退出：{qexc}")
@@ -866,44 +1054,7 @@ class StagedTranslationDaemon:
                 manifest.save(self.manifest_path)
                 continue
 
-            if res.status != "ok":
-                item.status = "failed"
-                item.error = res.error or f"status={res.status}"
-                manifest.save(self.manifest_path)
-                continue
-
-            item.status = "translated"
-            item.total_cues = res.total_cues
-            item.elapsed_sec = res.elapsed_sec
-            item.uncached_input_tokens = res.uncached_input_tokens
-            item.cache_read_tokens = res.cache_read_tokens
-            item.output_tokens = res.output_tokens
-            item.thinking_tokens = res.thinking_tokens
-            item.nominal_usd = res.nominal_usd
-            item.nominal_cny = res.nominal_cny
-            item.error = None
-            manifest.videos_since_last_heartbeat += 1
-            if res.quota_after:
-                self._last_quota = AgyQuota(**{k: v for k, v in res.quota_after.items() if k in AgyQuota.__dataclass_fields__})
-            manifest.save(self.manifest_path)
-
-            if self.heartbeat_every_videos > 0 and manifest.videos_since_last_heartbeat >= self.heartbeat_every_videos:
-                done_n = manifest.videos_since_last_heartbeat
-                if self._emit_event(
-                    "tx_progress_milestone",
-                    manifest,
-                    detail={
-                        "completed_since_last": done_n,
-                        "last_video": item.video_stem,
-                        "last_actress": item.actress,
-                    },
-                ):
-                    manifest.videos_since_last_heartbeat = 0
-                    manifest.save(self.manifest_path)
-
-            flush_reason = self._should_flush_writeback_now(manifest, item.actress)
-            if flush_reason:
-                self.flush_writebacks_to_nas(manifest, reason=flush_reason)
+            self._record_item_result(manifest, item, res)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -926,6 +1077,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default=DEFAULT_AGY_MODEL)
     parser.add_argument("--effort", default=DEFAULT_AGY_EFFORT, choices=("low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_TX_WORKERS,
+        help=f"Number of parallel agy translation workers (default: {DEFAULT_TX_WORKERS}; remote LLM inference is the bottleneck).",
+    )
+    parser.add_argument(
+        "--dual-asr-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Only pull and translate movies that have a .dual_asr.json file (skip legacy single-ASR .ja.pass1.srt).",
+    )
     parser.add_argument(
         "--upgrade-deepseek",
         action=argparse.BooleanOptionalAction,
@@ -969,6 +1132,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         upgrade_deepseek=args.upgrade_deepseek,
         overwrite=args.overwrite,
+        dual_asr_only=args.dual_asr_only,
+        workers=args.workers,
         write_summary=args.write_summary,
         update_nfo=args.update_nfo,
         min_five_hour_pct=args.min_five_hour_pct,

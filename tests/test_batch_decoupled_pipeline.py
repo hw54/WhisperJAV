@@ -200,6 +200,7 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
         staging_dir=tmp_path / "tx_staging",
         quiet_window=QuietWindow.parse("23:00-09:00"),
         upgrade_deepseek=True,
+        workers=1,
         writeback_batch_size=30,
         heartbeat_every_videos=2,  # trigger milestone after 2 movies
         quota_resume_margin_sec=60.0,
@@ -248,3 +249,70 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     for ev in events:
         rendered = format_heartbeat_report(ev)
         assert "[WhisperJAV 翻译]" in rendered
+
+
+def test_translation_daemon_parallel_workers_and_dual_asr_only_archive_root(tmp_path: Path):
+    import threading
+    import time
+
+    av_root = tmp_path / "AV"
+    # 2 dual-asr movies under actress A, 1 dual-asr movie under actress B, 1 legacy single-asr movie (MUST skip!)
+    d1 = av_root / "椎名心春" / "2025" / "M-001"
+    d2 = av_root / "椎名心春" / "2025" / "M-002"
+    d3 = av_root / "宮下玲奈" / "2025" / "M-003"
+    d4 = av_root / "A已引退" / "星野遥" / "2015" / "OLD-001"
+    hidden = av_root / "A已引退" / "星野遥" / ".whisperjav_batch"
+    for d in (d1, d2, d3, d4, hidden):
+        d.mkdir(parents=True)
+
+    for stem, d in (("M-001", d1), ("M-002", d2), ("M-003", d3)):
+        (d / f"{stem}.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
+        (d / f"{stem}.nfo").write_text(f"<?xml version='1.0' encoding='utf-8'?><movie><plot>ORIG {stem}</plot></movie>", encoding="utf-8")
+    # Legacy single-ASR without .dual_asr.json -> MUST be ignored when dual_asr_only=True
+    (d4 / "OLD-001.ja.pass1.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nあ\n", encoding="utf-8")
+    # Hidden batch dir -> MUST be pruned during os.walk
+    (hidden / "GHOST.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
+
+    in_flight_lock = threading.Lock()
+    state = {"cur": 0, "peak": 0}
+
+    def fake_translate(tgt: TranslationTarget, **kwargs) -> MovieTranslationResult:
+        with in_flight_lock:
+            state["cur"] += 1
+            state["peak"] = max(state["peak"], state["cur"])
+        time.sleep(0.05)
+        tgt.output_zh_srt.write_text(f"1\n00:00:01,000 --> 00:00:02,000\nZH-{tgt.video_stem}\n", encoding="utf-8")
+        tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+        tgt.output_zh_srt.with_name(f"{tgt.video_stem}.summary.txt").write_text(f"【剧情总览】\nSUM-{tgt.video_stem}\n", encoding="utf-8")
+        with in_flight_lock:
+            state["cur"] -= 1
+        return MovieTranslationResult(
+            video_stem=tgt.video_stem, source_kind="dual_asr", status="ok",
+            output_zh_srt=str(tgt.output_zh_srt), total_cues=1, elapsed_sec=1.0, nominal_cny=0.2,
+        )
+
+    events: list[dict] = []
+    daemon = StagedTranslationDaemon(
+        [av_root],
+        staging_dir=tmp_path / "tx_staging",
+        quiet_window=None,
+        dual_asr_only=True,
+        workers=3,
+        once=True,
+        on_event=events.append,
+        quota_fn=lambda: AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85),
+        translate_fn=fake_translate,
+        log_fn=lambda _: None,
+    )
+    assert daemon.run() == 0
+    assert state["peak"] >= 2  # proved genuine concurrent execution!
+    assert not (d4 / "OLD-001.ja.pass1.chinese.srt").exists()
+    assert not (hidden / "GHOST.ja.pass1.chinese.srt").exists()
+    for stem, d in (("M-001", d1), ("M-002", d2), ("M-003", d3)):
+        assert f"ZH-{stem}" in (d / f"{stem}.ja.pass1.chinese.srt").read_text(encoding="utf-8")
+        assert f"SUM-{stem}" in (d / f"{stem}.summary.txt").read_text(encoding="utf-8")
+        nfo_txt = (d / f"{stem}.nfo").read_text(encoding="utf-8")
+        assert f"ORIG {stem}" in nfo_txt and f"SUM-{stem}" in nfo_txt
+    actress_done = {e["detail"]["actress"] for e in events if e["event"] == "tx_actress_complete"}
+    assert actress_done == {"椎名心春", "宮下玲奈"}
+
