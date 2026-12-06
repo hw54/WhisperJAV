@@ -122,9 +122,10 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     for d in (m1, m2, m3):
         d.mkdir(parents=True)
 
-    # MOVIE-1: has Dual-ASR + old DeepSeek .chinese.srt (NO .agy_meta.json) -> MUST upgrade & backup .deepseek.bak!
+    # MOVIE-1: has Dual-ASR + old DeepSeek .chinese.srt (NO .agy_meta.json) + .nfo -> MUST upgrade, backup .deepseek.bak, and dual-write summary + NFO!
     (m1 / "MOVIE-1.dual_asr.json").write_text('{"schema_version": 1, "items": [{"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "おはよう", "asr2": "おはよう", "cer": 0, "dist": 0}]}', encoding="utf-8")
     (m1 / "MOVIE-1.ja.pass1.chinese.srt").write_text("OLD_DEEPSEEK_SUB\n", encoding="utf-8")
+    (m1 / "MOVIE-1.nfo").write_text("<?xml version='1.0' encoding='utf-8'?>\n<movie><title>M1</title><plot>原始剧情简介</plot></movie>\n", encoding="utf-8")
 
     # MOVIE-2: new Dual-ASR without Chinese SRT -> MUST translate
     (m2 / "MOVIE-2.dual_asr.json").write_text('{"schema_version": 1, "items": [{"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "こんばんは", "asr2": "こんばんは", "cer": 0, "dist": 0}]}', encoding="utf-8")
@@ -166,8 +167,11 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
         # Movie 1 finishes right at 23:05 (inside quiet window -> MUST NOT write back to NAS yet!)
         if tgt.video_stem == "MOVIE-1":
             clock[0] = datetime(2026, 12, 5, 23, 5, tzinfo=tz8)
+            assert kwargs.get("write_summary") is True
+            assert kwargs.get("update_nfo") is False  # NEVER touch NAS NFO inside local translate turn
             tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nAGY_MOVIE_1\n", encoding="utf-8")
             tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+            tgt.output_zh_srt.with_name("MOVIE-1.summary.txt").write_text("【剧情总览】\n测试剧情1\n", encoding="utf-8")
             return MovieTranslationResult(
                 video_stem="MOVIE-1", source_kind="dual_asr", status="ok",
                 output_zh_srt=str(tgt.output_zh_srt), total_cues=1, elapsed_sec=10.0, nominal_cny=0.5,
@@ -179,8 +183,9 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
                 "5小时限额已触及保护阈值（剩余 3% <= 5%）",
                 quota=AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=3, gemini_five_hour_reset="2026-12-06 03:00 CST"),
             )
-        # After quota recovery at 03:02 (still in quiet window!), verify MOVIE-1 STILL hasn't touched NAS!
+        # After quota recovery at 03:02 (still in quiet window!), verify MOVIE-1 STILL hasn't touched NAS SRT or NFO!
         assert (m1 / "MOVIE-1.ja.pass1.chinese.srt").read_text(encoding="utf-8") == "OLD_DEEPSEEK_SUB\n"
+        assert "测试剧情1" not in (m1 / "MOVIE-1.nfo").read_text(encoding="utf-8")
         # Advance to 09:05 (quiet window ended!) when Movie 2 finishes so writeback flushes both!
         clock[0] = datetime(2026, 12, 6, 9, 5, tzinfo=tz8)
         tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nAGY_MOVIE_2\n", encoding="utf-8")
@@ -224,6 +229,9 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     assert (m1 / "MOVIE-1.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("AGY_MOVIE_1")
     assert (m1 / "MOVIE-1.ja.pass1.chinese.srt.deepseek.bak").read_text(encoding="utf-8") == "OLD_DEEPSEEK_SUB\n"
     assert (m1 / "MOVIE-1.ja.pass1.chinese.srt.agy_meta.json").is_file()
+    assert "测试剧情1" in (m1 / "MOVIE-1.summary.txt").read_text(encoding="utf-8")
+    nfo_after = (m1 / "MOVIE-1.nfo").read_text(encoding="utf-8")
+    assert "原始剧情简介" in nfo_after and "测试剧情1" in nfo_after and "--- 字幕分场摘要 ---" in nfo_after
     assert (m2 / "MOVIE-2.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("AGY_MOVIE_2")
     assert (m3 / "MOVIE-3.ja.pass1.chinese.srt").read_text(encoding="utf-8") == "ALREADY_AGY\n"
 

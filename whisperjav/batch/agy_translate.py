@@ -176,6 +176,224 @@ def align_model_effort(model: str, effort: str) -> str:
     return model
 
 
+_SUMMARY_SPLIT_RE = re.compile(r"(?mi)^\s*={2,}\s*SUMMARY\s*={2,}\s*$")
+_SUMMARY_RANGE_RE = re.compile(r"^#?(\d+)\s*[-–—~]\s*#?(\d+)\s*\|\s*(.+)$")
+_SUMMARY_TS_RANGE_RE = re.compile(r"^\[?(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—~]\s*(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*\|\s*(.+)$")
+_SUMMARY_OVERVIEW_RE = re.compile(r"^(?:OVERVIEW|总览|概述|剧情总览)\s*[|：:]\s*(.+)$", re.IGNORECASE)
+_SUMMARY_FACET_SPEC: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("题材关系", ("THEME", "题材关系", "题材")),
+    ("氛围基调", ("MOOD", "氛围基调", "氛围")),
+    ("女主状态", ("HEROINE", "女主状态", "女主态度")),
+    ("主导互动", ("DYNAMICS", "主导互动", "互动主导")),
+    ("角色亮点", ("CAST", "角色亮点", "角色对比")),
+    ("场景服装", ("SETTING", "场景服装", "服装场景")),
+    ("玩法台词", ("PLAY", "玩法台词", "玩法特色", "玩法情绪")),
+    ("节奏对白", ("PACING", "节奏对白", "叙事风格")),
+    ("尺度注意", ("CONTENT_NOTE", "CAUTION", "尺度注意", "口味注意")),
+    ("独特亮点", ("HIGHLIGHT", "独特亮点", "亮点")),
+)
+_SUMMARY_FACET_ALIAS_MAP: dict[str, str] = {
+    alias.upper(): label for label, aliases in _SUMMARY_FACET_SPEC for alias in aliases
+}
+_SUMMARY_KV_RE = re.compile(r"^([A-Za-z_\u4e00-\u9fff]{2,16})\s*[|：:]\s*(.+)$")
+NFO_SUMMARY_BEGIN_MARKER = "--- 字幕分场摘要 ---"
+NFO_SUMMARY_END_MARKER = "--- /字幕分场摘要 ---"
+
+
+def _format_cue_ts(ts: str, *, end: bool = False) -> str:
+    parts = [p.strip() for p in (ts or "").split("-->")]
+    raw = parts[-1] if (end and len(parts) >= 2) else (parts[0] if parts else "")
+    m = re.match(r"(\d{2}:\d{2}:\d{2})", raw)
+    return m.group(1) if m else raw[:8]
+
+
+def _ts_to_seconds_safe(ts: str, *, end: bool = False) -> float:
+    hms = _format_cue_ts(ts, end=end)
+    m = re.match(r"(\d+):(\d+):(\d+)", hms or "")
+    if not m:
+        return 0.0
+    return float(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)))
+
+
+def _build_timeline_skeleton(
+    cues: Sequence[dict[str, Any]],
+    zh_map: dict[int, str],
+    *,
+    gap_threshold_sec: float = 55.0,
+    max_anchors: int = 26,
+) -> str:
+    """Build a compact cue/timestamp/dialogue anchor skeleton so long films never forget early scenes."""
+    if len(cues) < 60:
+        return ""
+    max_block_cues = max(55, len(cues) // 16)
+    blocks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for c in cues:
+        if not cur:
+            cur = [c]
+            continue
+        prev_end = _ts_to_seconds_safe(cur[-1]["ts"], end=True)
+        cur_start = _ts_to_seconds_safe(c["ts"], end=False)
+        gap = max(0.0, cur_start - prev_end)
+        if (gap >= gap_threshold_sec and len(cur) >= 4) or len(cur) >= max_block_cues:
+            blocks.append(cur)
+            cur = [c]
+        else:
+            cur.append(c)
+    if cur:
+        if blocks and len(cur) < 4:
+            blocks[-1].extend(cur)
+        else:
+            blocks.append(cur)
+
+    # Merge smallest-gap adjacent blocks if we exceeded max_anchors
+    while len(blocks) > max_anchors:
+        best_i = 0
+        best_gap = float("inf")
+        for i in range(len(blocks) - 1):
+            g = max(
+                0.0,
+                _ts_to_seconds_safe(blocks[i + 1][0]["ts"], end=False)
+                - _ts_to_seconds_safe(blocks[i][-1]["ts"], end=True),
+            )
+            if g < best_gap:
+                best_gap = g
+                best_i = i
+        blocks[best_i].extend(blocks[best_i + 1])
+        del blocks[best_i + 1]
+
+    def _snippet(c: dict[str, Any]) -> str:
+        txt = (zh_map.get(int(c["no"])) or str(c.get("asr1") or "")).replace("\n", " / ").strip()
+        return txt[:24] + ("…" if len(txt) > 24 else "")
+
+    lines: list[str] = []
+    for blk in blocks:
+        s_c, e_c = blk[0], blk[-1]
+        ts_s = _format_cue_ts(s_c["ts"], end=False)
+        ts_e = _format_cue_ts(e_c["ts"], end=True)
+        mid_c = blk[len(blk) // 2] if len(blk) >= 12 else None
+        mid_part = f" 中:「{_snippet(mid_c)}」" if mid_c is not None else ""
+        lines.append(
+            f"#{s_c['no']}-#{e_c['no']} ({ts_s}–{ts_e}, {len(blk)}句) "
+            f"首:「{_snippet(s_c)}」{mid_part} 尾:「{_snippet(e_c)}」"
+        )
+    return "\n".join(lines)
+
+
+def split_and_format_summary(
+    resp_text: str,
+    cues: Sequence[dict[str, Any]],
+) -> tuple[str, str]:
+    """Split optional trailing `===SUMMARY===` block from a translation turn and render RAG-ready plain text."""
+    text = resp_text or ""
+    m = _SUMMARY_SPLIT_RE.search(text)
+    if not m:
+        return text, ""
+    trans_part = text[: m.start()].rstrip()
+    summary_raw = text[m.end() :].strip()
+    if not summary_raw:
+        return trans_part, ""
+
+    cue_nos = [int(c["no"]) for c in cues]
+    cue_by_no = {int(c["no"]): c for c in cues}
+
+    def _nearest_cue(no: int) -> dict[str, Any] | None:
+        if no in cue_by_no:
+            return cue_by_no[no]
+        if not cue_nos:
+            return None
+        nearest = min(cue_nos, key=lambda x: abs(x - no))
+        return cue_by_no[nearest]
+
+    overview = ""
+    facets: dict[str, str] = {}
+    segments: list[str] = []
+    for raw_line in summary_raw.splitlines():
+        line = raw_line.strip().lstrip("-•* ").strip()
+        if not line or line.startswith("```"):
+            continue
+        if line in ("【剧情总览】", "【检索要素】", "【分场时间轴】"):
+            continue
+        mo = _SUMMARY_OVERVIEW_RE.match(line)
+        if mo:
+            overview = mo.group(1).strip()
+            continue
+        mr = _SUMMARY_RANGE_RE.match(line)
+        if mr:
+            s_no, e_no, desc = int(mr.group(1)), int(mr.group(2)), mr.group(3).strip()
+            if s_no > e_no:
+                s_no, e_no = e_no, s_no
+            c_s = _nearest_cue(s_no)
+            c_e = _nearest_cue(e_no)
+            if c_s and c_e:
+                ts_s = _format_cue_ts(c_s["ts"], end=False)
+                ts_e = _format_cue_ts(c_e["ts"], end=True)
+                segments.append(f"{ts_s}–{ts_e}  {desc}")
+            else:
+                segments.append(f"#{s_no}-#{e_no}  {desc}")
+            continue
+        mt = _SUMMARY_TS_RANGE_RE.match(line)
+        if mt:
+            segments.append(f"{mt.group(1)}–{mt.group(2)}  {mt.group(3).strip()}")
+            continue
+        mk = _SUMMARY_KV_RE.match(line)
+        if mk:
+            canonical = _SUMMARY_FACET_ALIAS_MAP.get(mk.group(1).strip().upper())
+            val = mk.group(2).strip()
+            if canonical and val and val not in ("无", "N/A", "none", "None", "-"):
+                facets[canonical] = val
+
+    blocks: list[str] = []
+    if overview:
+        blocks.append(f"【剧情总览】\n{overview}")
+    ordered_facet_lines = [
+        f"{label}：{facets[label]}"
+        for label, _ in _SUMMARY_FACET_SPEC
+        if label in facets
+    ]
+    if ordered_facet_lines:
+        blocks.append("【检索要素】\n" + "\n".join(ordered_facet_lines))
+    if segments:
+        blocks.append("【分场时间轴】\n" + "\n".join(segments))
+    formatted = "\n\n".join(blocks).strip()
+    if not formatted:
+        cleaned_lines = [ln.strip() for ln in summary_raw.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+        formatted = "\n".join(cleaned_lines).strip()
+    return trans_part, formatted
+
+
+def inject_summary_into_nfo(nfo_path: Path, summary_text: str) -> bool:
+    """Idempotently append/replace the AI subtitle summary block inside a Kodi/Emby `.nfo` `<plot>` element."""
+    summary_clean = (summary_text or "").strip()
+    if not summary_clean or not nfo_path.is_file():
+        return False
+    import xml.etree.ElementTree as ET
+
+    raw_xml = nfo_path.read_text(encoding="utf-8")
+    tree = ET.ElementTree(ET.fromstring(raw_xml))
+    root = tree.getroot()
+    plot_el = root.find("plot")
+    if plot_el is None:
+        plot_el = ET.SubElement(root, "plot")
+        existing = ""
+    else:
+        existing = (plot_el.text or "").strip()
+
+    # Strip any previous injected summary block so updates stay strictly idempotent
+    marker_re = re.compile(
+        r"\s*" + re.escape(NFO_SUMMARY_BEGIN_MARKER) + r".*?" + re.escape(NFO_SUMMARY_END_MARKER) + r"\s*",
+        re.DOTALL,
+    )
+    base_plot = marker_re.sub("", existing).strip()
+    injected_block = f"{NFO_SUMMARY_BEGIN_MARKER}\n{summary_clean}\n{NFO_SUMMARY_END_MARKER}"
+    plot_el.text = f"{base_plot}\n\n{injected_block}" if base_plot else injected_block
+
+    tmp = nfo_path.with_suffix(".nfo.tmp")
+    tree.write(tmp, encoding="utf-8", xml_declaration=True)
+    os.replace(tmp, nfo_path)
+    return True
+
+
 def parse_pipe_translations(text: str, valid_nos: set[int]) -> dict[int, str]:
     """Parse compact `no|zh` lines (with optional ` // ` two-speaker line break) from model text."""
     out: dict[int, str] = {}
@@ -521,6 +739,7 @@ class MovieTranslationResult:
     nominal_cny: float = 0.0
     quota_before: dict[str, Any] = field(default_factory=dict)
     quota_after: dict[str, Any] = field(default_factory=dict)
+    summary_path: str | None = None
     error: str | None = None
 
 
@@ -550,6 +769,8 @@ def translate_movie_with_agy(
     min_five_hour_pct: int = DEFAULT_MIN_FIVE_HOUR_PCT,
     min_weekly_pct: int = DEFAULT_MIN_WEEKLY_PCT,
     backup_existing: bool = False,
+    write_summary: bool = False,
+    update_nfo: bool = False,
     check_quota: bool = True,
     quota_fn: Callable[[], AgyQuota | None] | None = None,
     invoke_fn: Callable[..., subprocess.CompletedProcess[str]] = _default_agy_invoke,
@@ -602,6 +823,7 @@ def translate_movie_with_agy(
     # Resumable per-movie checkpoint sidecar (survives 5-hour quota stop!)
     state_path = target.output_zh_srt.with_suffix(".agy_state.json")
     zh_map: dict[int, str] = {}
+    summary_text = ""
     conv_id: str | None = None
     last_usage: dict[str, int] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
     start_batch_idx = 0
@@ -752,20 +974,53 @@ def translate_movie_with_agy(
             )
             body = _format_batch_lines(b)
 
+            is_final_batch = b_idx == len(batches) - 1
+            summary_tail_instruction = ""
+            if write_summary and is_final_batch:
+                n_total = len(cues)
+                seg_range = "4 to 8" if n_total < 600 else ("6 to 10" if n_total < 1200 else "7 to 12")
+                skeleton = _build_timeline_skeleton(cues, zh_map)
+                skeleton_block = (
+                    f"\nFULL-MOVIE STRUCTURAL ANCHORS (exact cue/timestamp pauses for grounding, do NOT translate these):\n{skeleton}\n"
+                    if skeleton
+                    else ""
+                )
+                summary_tail_instruction = (
+                    f"{skeleton_block}\n"
+                    "AFTER the last `no|zh` line, append one separator line `===SUMMARY===`, then write a compact RAG-ready Simplified Chinese summary strictly grounded in the ACTUAL translated dialogue (use NFO only for character names/premise; never invent acts absent from dialogue; keep actress/actor names strictly consistent with the official name in MOVIE CONTEXT / NFO rather than ad-hoc Chinese transliterations):\n"
+                    "OVERVIEW|<1-2 concise sentences summarizing the whole movie's plot/premise/arc>\n"
+                    "THEME|<题材与人物关系，用 / 分隔，如：双女主校园后宫 / 教师×女学生>\n"
+                    "MOOD|<整体氛围基调，优先选用并组合：轻松愉快 / 甜美可爱 / 搞笑反差 / 暧昧撩人 / 紧张刺激 / 羞耻屈辱 / 压抑背德 / 狂热放纵>\n"
+                    "HEROINE|<女主态度与心理曲线，如：一直积极主动 / 傲娇嘴硬→逐渐软化 / 纯情害羞→步步沦陷 / 全程羞耻忍耐 / 一直抗拒屈辱 / 反客为主·复仇>\n"
+                    "DYNAMICS|<主导权与互动模式，如：女攻男受·痴女主导 / 男强女弱·支配调教 / 双向奔赴 / 多女争宠 / 多男围攻 / 职场上下级压迫>\n"
+                    "CAST|<仅多女主或多关键角色时填写性格/分工反差；单女主常规片填无>\n"
+                    "SETTING|<具体场景地点、服装穿搭、丝袜材质与道具，用 / 分隔>\n"
+                    "PLAY|<具体玩法与台词声线特色，用 / 分隔，如：手交 / 足交 / 口交 / 中出 / 潮吹 / 淫语挑逗 / 贴耳低语 / 播报反差>\n"
+                    "PACING|<节奏与对白密度，如：强剧情·对白密集·铺垫充分 / 企划综艺·搞笑互动多 / 快节奏·直入主题>\n"
+                    "CONTENT_NOTE|<尺度与避雷提示，如：纯爱无雷 / 偏喜剧不压抑 / 含背德NTR（无暴力）/ 含多男羞耻心理刺激>\n"
+                    "HIGHLIGHT|<1句话点出本作与同类片最不同的独特亮点或记忆点>\n"
+                    f"Then list {seg_range} chronological self-contained scene segments covering cues 1..{cues[-1]['no']} (split 35+ min blocks if there is a clear phase/costume/location/plot turn; avoid generic filler):\n"
+                    "<start_no>-<end_no>|【分场标题·地点/装扮】<25-50字自包含简述：含人物、情绪/态度变化、具体玩法与标志性桥段或台词梗>\n"
+                    "No markdown fences, no extra prose."
+                )
+
             def _build_batch_prompt(force_full: bool) -> str:
                 if b_idx == 0 or not conv_id or force_full:
                     return (
                         f"=== MOVIE CONTEXT ===\n{ctx_block}\n\n"
                         f"{prev_block}{next_block}"
-                        f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):\n"
+                        f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):"
+                        f"{summary_tail_instruction}\n"
                         f"{body}"
                     )
                 brief_hint = "" if is_carbon else "Keep reasoning ultra-brief; "
                 return (
                     "Continue translating with the EXACT same JAV explicitness, ASR phonetic recovery, locked character names/roles, and two-line `- A\\n- B` speaker-turn discipline. "
-                    f"{brief_hint}output ONLY `no|zh` entries.\n"
+                    f"{brief_hint}output ONLY `no|zh` entries"
+                    f"{' (plus the trailing ===SUMMARY=== block)' if summary_tail_instruction else ''}.\n"
                     f"{next_block}"
-                    f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):\n"
+                    f"BATCH {b_idx + 1}/{len(batches)} — OUTPUT ONLY `no|zh` FOR ALL {len(b)} LINES ({b[0]['no']}..{b[-1]['no']}):"
+                    f"{summary_tail_instruction}\n"
                     f"{body}"
                 )
 
@@ -780,7 +1035,12 @@ def translate_movie_with_agy(
                     _save_state(b_idx)
                     raise
                 resp_text = str(res.get("response") or "")
-                parsed = parse_pipe_translations(resp_text, valid_nos)
+                trans_text = resp_text
+                if write_summary and is_final_batch:
+                    trans_text, parsed_summary = split_and_format_summary(resp_text, cues)
+                    if parsed_summary:
+                        summary_text = parsed_summary
+                parsed = parse_pipe_translations(trans_text, valid_nos)
                 if len(parsed) >= min_expected:
                     break
                 preview = resp_text.replace("\n", " ").strip()[:140]
@@ -850,6 +1110,19 @@ def translate_movie_with_agy(
     os.replace(tmp_srt, target.output_zh_srt)
     clean_leaked_context_tags_in_srt(target.output_zh_srt, wrap_long_lines=True)
 
+    summary_out_path: str | None = None
+    if write_summary and summary_text:
+        sum_file = target.output_zh_srt.with_name(f"{target.video_stem}.summary.txt")
+        tmp_sum = sum_file.with_suffix(".txt.tmp")
+        tmp_sum.write_text(summary_text + "\n", encoding="utf-8")
+        os.replace(tmp_sum, sum_file)
+        summary_out_path = str(sum_file)
+        if update_nfo and target.nfo_path is not None and target.nfo_path.is_file():
+            try:
+                inject_summary_into_nfo(target.nfo_path, summary_text)
+            except Exception as exc:
+                log_fn(f"  [agy/{target.video_stem}] NFO 摘要写入跳过：{exc}")
+
     # Remove resumable checkpoint once output SRT is complete
     if state_path.exists():
         state_path.unlink(missing_ok=True)
@@ -890,6 +1163,7 @@ def translate_movie_with_agy(
         nominal_cny=nom["nominal_cny"],
         quota_before=asdict(quota_before) if quota_before else {},
         quota_after=asdict(quota_after) if quota_after else {},
+        summary_path=summary_out_path,
     )
     meta_sidecar = target.output_zh_srt.with_name(f"{target.output_zh_srt.name}.agy_meta.json")
     meta_sidecar.write_text(json.dumps(asdict(result), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -906,6 +1180,8 @@ def run_agy_batch(
     out_dir: Path | None = None,
     overwrite: bool = False,
     backup_existing: bool = False,
+    write_summary: bool = False,
+    update_nfo: bool = False,
     min_five_hour_pct: int = DEFAULT_MIN_FIVE_HOUR_PCT,
     min_weekly_pct: int = DEFAULT_MIN_WEEKLY_PCT,
     max_movies: int = 0,
@@ -947,6 +1223,8 @@ def run_agy_batch(
                 min_five_hour_pct=min_five_hour_pct,
                 min_weekly_pct=min_weekly_pct,
                 backup_existing=backup_existing,
+                write_summary=write_summary,
+                update_nfo=update_nfo,
                 quota_fn=get_quota,
                 invoke_fn=invoke_fn,
                 log_fn=log_fn,
@@ -1028,6 +1306,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None, help="Optional output directory (keeps original NAS SRT untouched).")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing .ja.pass1.chinese.srt.")
     parser.add_argument("--backup", action="store_true", help="Backup existing .chinese.srt as .deepseek.bak when overwriting.")
+    parser.add_argument("--write-summary", action="store_true", help="Append a compact RAG-ready plain-text plot/timeline summary (<stem>.summary.txt) on the final translation turn.")
+    parser.add_argument("--update-nfo", action="store_true", help="Also idempotently inject the summary into the movie's .nfo <plot> element (requires --write-summary).")
     parser.add_argument("--min-five-hour-pct", type=int, default=DEFAULT_MIN_FIVE_HOUR_PCT, help="Stop cleanly when 5h quota <= N%% (default: 5).")
     parser.add_argument("--min-weekly-pct", type=int, default=DEFAULT_MIN_WEEKLY_PCT, help="Stop cleanly when weekly quota <= N%% (default: 5).")
     parser.add_argument("--max-movies", type=int, default=0, help="Optional cap on number of movies to translate (0 = unlimited).")
@@ -1043,6 +1323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_dir=args.out_dir,
         overwrite=args.overwrite,
         backup_existing=args.backup,
+        write_summary=args.write_summary,
+        update_nfo=args.update_nfo,
         min_five_hour_pct=args.min_five_hour_pct,
         min_weekly_pct=args.min_weekly_pct,
         max_movies=args.max_movies,

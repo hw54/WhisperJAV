@@ -146,6 +146,8 @@ python -m whisperjav.batch.agy_translate \
 | `--model` / `--effort` | `gemini-4-neon-low` / `low` | 自动对齐模型后缀与 effort；内部使用临时零工具自定义 agent（`tools: []`），裁掉 ~7,100 token/轮工具底座 |
 | `--batch-size` | `60` | 每轮翻译句数（推荐 `60` 平衡质量与缓存命中；极速省额可用 `110`） |
 | `--upgrade-deepseek` / `--no-upgrade-deepseek` | 开启 | 存在 `.dual_asr.json` 且无 `.agy_meta.json` 时，自动重翻覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak` |
+| `--write-summary` / `--no-write-summary` | 开启 | 尾轮顺手生成面向 RAG 的极简纯文本 `<片名>.summary.txt`（剧情总览 + 检索要素 + 精准分场时间轴，零额外轮次） |
+| `--update-nfo` / `--no-update-nfo` | 开启 | 白天写回 NAS 时同步幂等追加到 `<片名>.nfo` 的 `<plot>` 末尾（保留原简介，夜间静音窗内零触碰 NAS） |
 | `--quiet-window` | `23:00-09:00` | 睡前 15 分钟一次性拉完待翻轻量文件，夜间 0 读写 NAS 本地续翻，09:00 自动批量写回（传 `""` 关闭） |
 | `--writeback-batch-size` | `30` | 白天每攒满 N 部（或某女优整目录翻完）批量写回 NAS 一次 |
 | `--heartbeat-every-videos` | `30` | 每翻完 N 部推送一次 `[WhisperJAV 翻译]` 飞书阶段进度 |

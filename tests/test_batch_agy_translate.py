@@ -307,3 +307,69 @@ def test_translate_movie_recovers_from_sporadic_refusal_via_fresh_session(tmp_pa
     assert res.conversation_id == "fresh-conv"
     assert "好舒服" in tgt.output_zh_srt.read_text(encoding="utf-8")
 
+
+def test_split_and_format_summary_and_nfo_injection_idempotent(tmp_path: Path):
+    from whisperjav.batch.agy_translate import (
+        NFO_SUMMARY_BEGIN_MARKER,
+        NFO_SUMMARY_END_MARKER,
+        _build_timeline_skeleton,
+        inject_summary_into_nfo,
+        split_and_format_summary,
+    )
+
+    cues = [
+        {"no": i, "ts": f"00:{i // 2:02d}:00,000 --> 00:{i // 2:02d}:20,000", "asr1": f"台词{i}"}
+        for i in range(1, 81)
+    ]
+    zh_map = {i: f"中文台词{i}" for i in range(1, 81)}
+    skeleton = _build_timeline_skeleton(cues, zh_map)
+    assert "#1-" in skeleton and "#80" in skeleton and "中文台词1" in skeleton
+
+    resp = (
+        "79|快要结束\n80|结束啦\n"
+        "===SUMMARY===\n"
+        "OVERVIEW|一部双女主校园反差喜剧。\n"
+        "THEME|双女主校园后宫 / 教师×女学生\n"
+        "MOOD|轻松愉快 / 搞笑反差\n"
+        "HEROINE|一直积极主动\n"
+        "DYNAMICS|多女争宠\n"
+        "CAST|无\n"
+        "SETTING|教室 / 校服\n"
+        "PLAY|耳语挑逗 / 3P\n"
+        "PACING|强剧情·对白密集\n"
+        "CONTENT_NOTE|偏喜剧不压抑\n"
+        "HIGHLIGHT|双女主性格强烈反差与争宠桥段。\n"
+        "1-40|【教室开场·校服】两位女学生轮流向老师撒娇试探。\n"
+        "41-80|【放学互动·保健室】双女主联合攻势让老师彻底沦陷。\n"
+    )
+    trans_part, formatted = split_and_format_summary(resp, cues)
+    assert "79|快要结束" in trans_part and "===SUMMARY===" not in trans_part
+    assert "【剧情总览】" in formatted
+    assert "【检索要素】" in formatted
+    assert "题材关系：双女主校园后宫 / 教师×女学生" in formatted
+    assert "角色亮点" not in formatted  # "无" is filtered out
+    assert "独特亮点：双女主性格强烈反差与争宠桥段。" in formatted
+    assert "00:00:00–00:20:20  【教室开场·校服】" in formatted
+    assert "00:20:00–00:40:20  【放学互动·保健室】" in formatted
+
+    nfo = tmp_path / "TEST-001.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>TEST</title><outline>原短简介</outline><plot>原剧情简介</plot></movie>\n",
+        encoding="utf-8",
+    )
+    assert inject_summary_into_nfo(nfo, formatted) is True
+    once = nfo.read_text(encoding="utf-8")
+    assert "原剧情简介" in once and "原短简介" in once
+    assert once.count(NFO_SUMMARY_BEGIN_MARKER) == 1
+    assert once.count(NFO_SUMMARY_END_MARKER) == 1
+
+    # Running a second time with updated summary MUST stay idempotent (replace only the marked block)
+    assert inject_summary_into_nfo(nfo, "【剧情总览】\n更新后总览") is True
+    twice = nfo.read_text(encoding="utf-8")
+    assert "原剧情简介" in twice
+    assert "更新后总览" in twice
+    assert "一部双女主校园反差喜剧" not in twice
+    assert twice.count(NFO_SUMMARY_BEGIN_MARKER) == 1
+
+

@@ -26,6 +26,7 @@ from .agy_translate import (
     TranslationTarget,
     align_model_effort,
     fetch_agy_quota,
+    inject_summary_into_nfo,
     parse_agy_reset_time,
     translate_movie_with_agy,
 )
@@ -73,6 +74,9 @@ class StagedTxItem:
     local_story_card: str | None
     local_zh_srt: str
     local_meta_json: str
+    nas_nfo: str | None = None
+    nas_summary_txt: str | None = None
+    local_summary_txt: str | None = None
     status: str = "staged"  # staged | translated | written_back | failed
     total_cues: int = 0
     elapsed_sec: float = 0.0
@@ -103,6 +107,9 @@ class StagedTxItem:
             local_story_card=data.get("local_story_card"),
             local_zh_srt=str(data["local_zh_srt"]),
             local_meta_json=str(data["local_meta_json"]),
+            nas_nfo=data.get("nas_nfo"),
+            nas_summary_txt=data.get("nas_summary_txt"),
+            local_summary_txt=data.get("local_summary_txt"),
             status=str(data.get("status") or "staged"),
             total_cues=int(data.get("total_cues") or 0),
             elapsed_sec=float(data.get("elapsed_sec") or 0.0),
@@ -194,6 +201,8 @@ class StagedTranslationDaemon:
         batch_size: int = DEFAULT_BATCH_SIZE,
         upgrade_deepseek: bool = True,
         overwrite: bool = False,
+        write_summary: bool = True,
+        update_nfo: bool = True,
         min_five_hour_pct: int = DEFAULT_MIN_FIVE_HOUR_PCT,
         min_weekly_pct: int = DEFAULT_MIN_WEEKLY_PCT,
         writeback_batch_size: int = DEFAULT_TX_WRITEBACK_BATCH,
@@ -221,6 +230,8 @@ class StagedTranslationDaemon:
         self.batch_size = max(1, int(batch_size))
         self.upgrade_deepseek = bool(upgrade_deepseek)
         self.overwrite = bool(overwrite)
+        self.write_summary = bool(write_summary)
+        self.update_nfo = bool(update_nfo)
         self.min_five_hour_pct = int(min_five_hour_pct)
         self.min_weekly_pct = int(min_weekly_pct)
         self.writeback_batch_size = max(1, int(writeback_batch_size))
@@ -462,6 +473,8 @@ class StagedTranslationDaemon:
 
                 local_zh = local_dir / f"{stem}.ja.pass1.chinese.srt"
                 local_meta = local_dir / f"{stem}.ja.pass1.chinese.srt.agy_meta.json"
+                nas_summary = parent / f"{stem}.summary.txt"
+                local_summary = local_dir / f"{stem}.summary.txt"
                 manifest.items[item_id] = StagedTxItem(
                     item_id=item_id,
                     root=str(root),
@@ -472,6 +485,8 @@ class StagedTranslationDaemon:
                     nas_dir=str(parent),
                     nas_zh_srt=str(nas_zh),
                     nas_meta_json=str(nas_meta),
+                    nas_nfo=str(nfo_src) if (nfo_src is not None and nfo_src.is_file()) else None,
+                    nas_summary_txt=str(nas_summary),
                     local_dir=str(local_dir),
                     local_dual_asr=local_dual,
                     local_ja_srt=local_ja,
@@ -479,6 +494,7 @@ class StagedTranslationDaemon:
                     local_story_card=local_sc,
                     local_zh_srt=str(local_zh),
                     local_meta_json=str(local_meta),
+                    local_summary_txt=str(local_summary),
                     status="staged",
                 )
                 pulled += 1
@@ -538,6 +554,17 @@ class StagedTranslationDaemon:
                 _atomic_copy_file(local_zh, nas_zh)
                 if local_meta.is_file():
                     _atomic_copy_file(local_meta, nas_meta)
+                local_sum = Path(it.local_summary_txt) if it.local_summary_txt else (Path(it.local_dir) / f"{it.video_stem}.summary.txt")
+                if local_sum.is_file():
+                    nas_sum = Path(it.nas_summary_txt) if it.nas_summary_txt else (Path(it.nas_dir) / f"{it.video_stem}.summary.txt")
+                    _atomic_copy_file(local_sum, nas_sum)
+                    if self.update_nfo:
+                        nas_nfo_path = Path(it.nas_nfo) if it.nas_nfo else (Path(it.nas_dir) / f"{it.video_stem}.nfo")
+                        if nas_nfo_path.is_file():
+                            try:
+                                inject_summary_into_nfo(nas_nfo_path, local_sum.read_text(encoding="utf-8"))
+                            except Exception as nfo_exc:
+                                self.log(f"[Tx-Writeback] NFO 摘要写入跳过 ({it.video_stem}): {nfo_exc}")
             except OSError as exc:
                 self.log(f"[Tx-Writeback] NAS 写回暂失败（留待下次重试）：{it.video_stem} -> {exc}")
                 continue
@@ -762,7 +789,7 @@ class StagedTranslationDaemon:
             f"[Tx-Daemon] 启动独立翻译批处理 | 模型={self.model} (bs={self.batch_size}, effort={self.effort}) | "
             f"监控目录={len(self.roots)} | 静音窗={self.quiet_window or '无'} | "
             f"写回批次={self.writeback_batch_size} | 心跳=每 {self.heartbeat_every_videos} 部 | "
-            f"自动升级旧DeepSeek={self.upgrade_deepseek}"
+            f"自动升级旧DeepSeek={self.upgrade_deepseek} | 摘要双写={self.write_summary}(NFO={self.update_nfo})"
         )
 
         # Initial daytime flush & pull
@@ -813,6 +840,8 @@ class StagedTranslationDaemon:
                     model=self.model,
                     effort=self.effort,
                     batch_size=self.batch_size,
+                    write_summary=self.write_summary,
+                    update_nfo=False,
                     min_five_hour_pct=self.min_five_hour_pct,
                     min_weekly_pct=self.min_weekly_pct,
                     quota_fn=self.quota_fn,
@@ -903,6 +932,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Auto-upgrade existing DeepSeek subtitles when .dual_asr.json exists without .agy_meta.json (default: enabled).",
     )
+    parser.add_argument(
+        "--write-summary",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Generate RAG-ready plain-text <stem>.summary.txt on the final translation turn (default: enabled).",
+    )
+    parser.add_argument(
+        "--update-nfo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Idempotently append/update the summary inside NAS <stem>.nfo <plot> during writeback (default: enabled).",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Re-translate even if .agy_meta.json already exists.")
     parser.add_argument("--min-five-hour-pct", type=int, default=DEFAULT_MIN_FIVE_HOUR_PCT)
     parser.add_argument("--min-weekly-pct", type=int, default=DEFAULT_MIN_WEEKLY_PCT)
@@ -928,6 +969,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         upgrade_deepseek=args.upgrade_deepseek,
         overwrite=args.overwrite,
+        write_summary=args.write_summary,
+        update_nfo=args.update_nfo,
         min_five_hour_pct=args.min_five_hour_pct,
         min_weekly_pct=args.min_weekly_pct,
         writeback_batch_size=args.writeback_batch_size,
