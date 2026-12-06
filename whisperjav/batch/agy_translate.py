@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -46,6 +47,9 @@ NOMINAL_LIST_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "claude-opus": {"input": 15.00, "cache_read": 1.50, "output": 75.00},
 }
 DEFAULT_USD_TO_CNY = 7.2
+DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
+DEFAULT_DEEPSEEK_FALLBACK_MODEL = "deepseek-chat"
+_INLINE_MOAN_LOOP_RE = re.compile(r"((?:[あぁいぃうぅえぇおぉんっハはふッアァイィウゥオォン]{1,2}[、,，…\.!\s]{0,2}))\1{7,}")
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 _QUOTA_LINE_RE = re.compile(
@@ -683,6 +687,232 @@ def discover_translation_targets(
     return targets
 
 
+def _cap_inline_moan_loop(text: str) -> str:
+    """Collapse extreme Whisper stutter loops (e.g. 100x 'あ、' before real speech) that can stall LLM decoding."""
+    if len(text) < 24:
+        return text
+    return _INLINE_MOAN_LOOP_RE.sub(lambda m: f"{m.group(1).strip()}、{m.group(1).strip()}……", text)
+
+
+def _resolve_deepseek_api_key() -> str:
+    direct = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if direct:
+        return direct
+    env_candidates = [
+        Path(os.environ["DEEPSEEK_ENV_FILE"]).expanduser() if os.environ.get("DEEPSEEK_ENV_FILE") else None,
+        Path.home() / ".config" / "slopemax" / "s3-daily.env",
+    ]
+    for p in env_candidates:
+        if p is None or not p.is_file():
+            continue
+        try:
+            for raw_line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw_line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == "DEEPSEEK_API_KEY":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return ""
+
+
+def _default_deepseek_post(
+    payload: dict[str, Any],
+    *,
+    api_key: str,
+    url: str = DEEPSEEK_API_URL,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def translate_missing_cues_with_deepseek(
+    missing_cues: Sequence[dict[str, Any]],
+    *,
+    all_cues: Sequence[dict[str, Any]],
+    zh_map: dict[int, str],
+    context_block: str,
+    api_key: str | None = None,
+    model: str = DEFAULT_DEEPSEEK_FALLBACK_MODEL,
+    chunk_size: int = 30,
+    timeout: float = 120.0,
+    post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
+) -> dict[int, str]:
+    """Fallback translator via DeepSeek Chat API ONLY for cues blocked/missed by agy."""
+    key = (api_key if api_key is not None else _resolve_deepseek_api_key()).strip()
+    if not key or not missing_cues:
+        return {}
+
+    idx_by_no = {int(c["no"]): idx for idx, c in enumerate(all_cues)}
+    system_prompt = f"{_load_rich_jav_rules()}\n\n{HYDROGEN_OUTPUT_PROTOCOL}"
+    recovered: dict[int, str] = {}
+
+    for off in range(0, len(missing_cues), max(1, chunk_size)):
+        chunk = list(missing_cues[off : off + max(1, chunk_size)])
+        valid_nos = {int(c["no"]) for c in chunk}
+        first_idx = idx_by_no.get(int(chunk[0]["no"]), 0)
+        last_idx = idx_by_no.get(int(chunk[-1]["no"]), len(all_cues) - 1)
+
+        prev_lines = [
+            f"{all_cues[i]['no']}|{zh_map.get(int(all_cues[i]['no'])) or all_cues[i]['asr1']}"
+            for i in range(max(0, first_idx - 2), first_idx)
+        ]
+        next_lines = [
+            f"{all_cues[i]['no']}|{zh_map.get(int(all_cues[i]['no'])) or all_cues[i]['asr1']}"
+            for i in range(last_idx + 1, min(len(all_cues), last_idx + 3))
+        ]
+        prev_block = (
+            "PRECEDING CONTEXT (already translated, do NOT repeat):\n" + "\n".join(prev_lines) + "\n\n"
+            if prev_lines
+            else ""
+        )
+        next_block = (
+            "FOLLOWING CONTEXT (for continuity only, do NOT translate):\n" + "\n".join(next_lines) + "\n\n"
+            if next_lines
+            else ""
+        )
+        body = "\n".join(f"{c['no']}|{c['tx_src']}" for c in chunk)
+        user_prompt = (
+            f"=== MOVIE CONTEXT ===\n{context_block}\n\n"
+            f"{prev_block}{next_block}"
+            f"OUTPUT ONLY `no|zh` FOR ALL {len(chunk)} LINES:\n{body}"
+        )
+        payload = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        data = post_fn(payload, api_key=key, timeout=timeout)
+        choices = data.get("choices") or []
+        if not choices:
+            continue
+        content = str((choices[0].get("message") or {}).get("content") or "")
+        recovered.update(parse_pipe_translations(content, valid_nos))
+    return recovered
+
+
+def _build_summary_schema_lines(cues: Sequence[dict[str, Any]]) -> str:
+    n_total = len(cues)
+    seg_range = "4 to 8" if n_total < 600 else ("6 to 10" if n_total < 1200 else "7 to 12")
+    last_no = cues[-1]["no"] if cues else 1
+    return (
+        "OVERVIEW|<1-2 concise sentences summarizing the whole movie's plot/premise/arc>\n"
+        "THEME|<题材与人物关系，用 / 分隔，如：双女主校园后宫 / 教师×女学生>\n"
+        "MOOD|<整体氛围基调，优先选用并组合：轻松愉快 / 甜美可爱 / 搞笑反差 / 暧昧撩人 / 紧张刺激 / 羞耻屈辱 / 压抑背德 / 狂热放纵>\n"
+        "HEROINE|<女主态度与心理曲线，如：一直积极主动 / 傲娇嘴硬→逐渐软化 / 纯情害羞→步步沦陷 / 全程羞耻忍耐 / 一直抗拒屈辱 / 反客为主·复仇>\n"
+        "DYNAMICS|<主导权与互动模式，如：女攻男受·痴女主导 / 男强女弱·支配调教 / 双向奔赴 / 多女争宠 / 多男围攻 / 职场上下级压迫>\n"
+        "CAST|<仅多女主或多关键角色时填写性格/分工反差；单女主常规片填无>\n"
+        "SETTING|<具体场景地点、服装穿搭、丝袜材质与道具，用 / 分隔>\n"
+        "PLAY|<具体玩法与台词声线特色，用 / 分隔，如：手交 / 足交 / 口交 / 中出 / 潮吹 / 淫语挑逗 / 贴耳低语 / 播报反差>\n"
+        "PACING|<节奏与对白密度，如：强剧情·对白密集·铺垫充分 / 企划综艺·搞笑互动多 / 快节奏·直入主题>\n"
+        "CONTENT_NOTE|<尺度与避雷提示，如：纯爱无雷 / 偏喜剧不压抑 / 含背德NTR（无暴力）/ 含多男羞耻心理刺激>\n"
+        "HIGHLIGHT|<1句话点出本作与同类片最不同的独特亮点或记忆点>\n"
+        f"Then list {seg_range} chronological self-contained scene segments covering cues 1..{last_no} (split 35+ min blocks if there is a clear phase/costume/location/plot turn; avoid generic filler):\n"
+        "<start_no>-<end_no>|【分场标题·地点/装扮】<25-50字自包含简述：含人物、情绪/态度变化、具体玩法与标志性桥段或台词梗>\n"
+        "No markdown fences, no extra prose."
+    )
+
+
+def generate_summary_with_deepseek(
+    cues: Sequence[dict[str, Any]],
+    zh_map: dict[int, str],
+    *,
+    context_block: str,
+    api_key: str | None = None,
+    model: str = DEFAULT_DEEPSEEK_FALLBACK_MODEL,
+    timeout: float = 120.0,
+    post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
+) -> str:
+    """Generate a RAG-ready summary via DeepSeek Chat API from the COMPLETE translated dialogue (agy + DeepSeek)."""
+    key = (api_key if api_key is not None else _resolve_deepseek_api_key()).strip()
+    if not key or not cues:
+        return ""
+
+    skeleton = _build_timeline_skeleton(cues, zh_map)
+    skeleton_block = (
+        f"FULL-MOVIE STRUCTURAL ANCHORS (exact cue/timestamp pauses for grounding):\n{skeleton}\n\n"
+        if skeleton
+        else ""
+    )
+
+    # Include the full final translated dialogue (combining agy + DeepSeek rescued lines).
+    # For extreme >2500-cue transcripts, evenly stride so prompt stays well within context window.
+    max_lines = 2500
+    if len(cues) <= max_lines:
+        selected = list(cues)
+    else:
+        step = len(cues) / max_lines
+        selected = [cues[int(i * step)] for i in range(max_lines)]
+        if selected[-1]["no"] != cues[-1]["no"]:
+            selected[-1] = cues[-1]
+
+    transcript_lines: list[str] = []
+    prev_sec: float | None = None
+    for c in selected:
+        m = re.match(r"(\d+):(\d+):(\d+)", str(c.get("ts") or ""))
+        sec = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) if m else 0.0
+        if prev_sec is None or (sec - prev_sec) >= 45.0:
+            transcript_lines.append(f"--- [{str(c.get('ts') or '')[:8]}] ---")
+        text = (zh_map.get(int(c["no"])) or str(c.get("asr1") or "")).replace("\n", " ").strip()
+        transcript_lines.append(f"{c['no']}|{text}")
+        prev_sec = sec
+
+    schema_lines = _build_summary_schema_lines(cues)
+    user_prompt = (
+        f"=== MOVIE CONTEXT ===\n{context_block}\n\n"
+        f"{skeleton_block}"
+        "Write a compact RAG-ready Simplified Chinese summary strictly grounded in the COMPLETE translated dialogue below "
+        "(use MOVIE CONTEXT only for official performer names/movie code; never invent acts absent from dialogue; "
+        "keep actress/actor names strictly consistent with MOVIE CONTEXT rather than ad-hoc Chinese transliterations):\n"
+        f"{schema_lines}\n\n"
+        "=== COMPLETE TRANSLATED DIALOGUE ===\n"
+        + "\n".join(transcript_lines)
+    )
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a professional adult-film archive metadata editor. "
+                    "Produce accurate, objective, RAG-ready Simplified Chinese plot & scene-timeline metadata "
+                    "strictly following the requested `KEY|value` and `<start_no>-<end_no>|...` format."
+                ),
+            },
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    data = post_fn(payload, api_key=key, timeout=timeout)
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    raw_content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    if not raw_content:
+        return ""
+    if not _SUMMARY_SPLIT_RE.search(raw_content):
+        raw_content = f"===SUMMARY===\n{raw_content}"
+    _, formatted = split_and_format_summary(raw_content, cues)
+    return formatted
+
+
 def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], int]:
     """Load normalized cues `[{no, ts, asr1, asr2, tx_src}]` and diff count."""
     if target.dual_asr_path is not None and target.dual_asr_path.is_file():
@@ -696,8 +926,8 @@ def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], 
             cues = []
             for it in items:
                 no = int(it["no"])
-                a1 = a1_by_no.get(no, str(it.get("asr1") or ""))
-                a2 = str(it.get("asr2") or "").strip()
+                a1 = _cap_inline_moan_loop(a1_by_no.get(no, str(it.get("asr1") or "")))
+                a2 = _cap_inline_moan_loop(str(it.get("asr2") or "").strip())
                 tx_src = f"{a1} 【別聴: {a2}】" if (no in diff_set and a2 and a2 != a1) else a1
                 cues.append({"no": no, "ts": str(it["ts"]), "asr1": a1, "asr2": a2, "tx_src": tx_src})
             return cues, len(diff_set)
@@ -706,7 +936,7 @@ def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], 
         raw_entries = parse_srt_entries(target.ja_srt_path.read_text(encoding="utf-8", errors="replace"))
         compressed, _ = compress_ja_moan_walls(raw_entries)
         cues = [
-            {"no": no, "ts": ts, "asr1": txt, "asr2": "", "tx_src": txt}
+            {"no": no, "ts": ts, "asr1": _cap_inline_moan_loop(txt), "asr2": "", "tx_src": _cap_inline_moan_loop(txt)}
             for no, ts, txt in compressed
         ]
         return cues, 0
@@ -744,6 +974,7 @@ class MovieTranslationResult:
     total_cues: int = 0
     diff_cues: int = 0
     missing_cues: int = 0
+    deepseek_fallback_cues: int = 0
     batches_done: int = 0
     batches_total: int = 0
     elapsed_sec: float = 0.0
@@ -791,6 +1022,8 @@ def translate_movie_with_agy(
     backup_existing: bool = False,
     write_summary: bool = False,
     update_nfo: bool = False,
+    deepseek_fallback: bool = True,
+    deepseek_post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
     check_quota: bool = True,
     quota_fn: Callable[[], AgyQuota | None] | None = None,
     invoke_fn: Callable[..., subprocess.CompletedProcess[str]] = _default_agy_invoke,
@@ -848,6 +1081,8 @@ def translate_movie_with_agy(
     conv_id: str | None = None
     last_usage: dict[str, int] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
     start_batch_idx = 0
+    deepseek_rescued = 0
+    had_safety_reset = False
     if state_path.is_file():
         try:
             st = json.loads(state_path.read_text(encoding="utf-8"))
@@ -856,6 +1091,8 @@ def translate_movie_with_agy(
                 conv_id = st.get("conversation_id")
                 last_usage = dict(st.get("last_usage") or last_usage)
                 start_batch_idx = int(st.get("next_batch_idx") or 0)
+                deepseek_rescued = int(st.get("deepseek_rescued") or 0)
+                had_safety_reset = bool(st.get("had_safety_reset") or False)
                 if start_batch_idx > 0:
                     log_fn(f"[agy/{target.video_stem}] 断点续翻：从第 {start_batch_idx + 1}/{len(batches)} 批继续")
         except Exception:
@@ -874,6 +1111,8 @@ def translate_movie_with_agy(
                     "conversation_id": conv_id,
                     "next_batch_idx": next_idx,
                     "last_usage": last_usage,
+                    "deepseek_rescued": deepseek_rescued,
+                    "had_safety_reset": had_safety_reset,
                     "zh_map": {str(k): v for k, v in zh_map.items()},
                 },
                 ensure_ascii=False,
@@ -920,7 +1159,19 @@ def translate_movie_with_agy(
                 ]
                 if conv_id and not stateless:
                     cmd.extend(["--conversation", conv_id])
-                proc = invoke_fn(cmd, cwd=empty_cwd, timeout=300.0)
+                try:
+                    proc = invoke_fn(cmd, cwd=empty_cwd, timeout=300.0)
+                except subprocess.TimeoutExpired as texc:
+                    last_err = f"agy subprocess timed out after {texc.timeout}s"
+                    if not stateless:
+                        conv_id = None
+                    if attempt < retries:
+                        log_fn(
+                            f"  [agy/{target.video_stem}] 请求超时（尝试 {attempt + 1}/{retries + 1}），重置会话重试…"
+                        )
+                        time.sleep(3.0)
+                        continue
+                    raise RuntimeError(last_err) from texc
                 combined_err = f"{proc.stderr}\n{proc.stdout}"
                 if proc.returncode != 0:
                     if _SAFETY_BLOCK_RE.search(combined_err):
@@ -1013,13 +1264,21 @@ def translate_movie_with_agy(
 
             b = batches[b_idx]
             valid_nos = {x["no"] for x in b}
-            prev_ctx = batches[b_idx - 1][-3:] if b_idx > 0 else []
+            prev_ctx = batches[b_idx - 1][-5:] if b_idx > 0 else []
             next_ctx = batches[b_idx + 1][:3] if b_idx + 1 < len(batches) else []
+            prev_lines = [
+                (
+                    f"{x['no']}|{x['asr1']} => {zh_map[x['no']].replace(chr(10), ' // ')}"
+                    if zh_map.get(x["no"])
+                    else f"{x['no']}|{x['asr1']}"
+                )
+                for x in prev_ctx
+            ]
             prev_block = (
-                "PRECEDING CONTEXT (already translated, do NOT repeat):\n"
-                + "\n".join(f"{x['no']}|{x['asr1']}" for x in prev_ctx)
+                "PRECEDING CONTEXT (already translated, preserve established names/pronouns/tone, do NOT repeat):\n"
+                + "\n".join(prev_lines)
                 + "\n\n"
-                if prev_ctx
+                if prev_lines
                 else ""
             )
             next_block = (
@@ -1034,8 +1293,6 @@ def translate_movie_with_agy(
             is_final_batch = b_idx == len(batches) - 1
             summary_tail_instruction = ""
             if write_summary and is_final_batch:
-                n_total = len(cues)
-                seg_range = "4 to 8" if n_total < 600 else ("6 to 10" if n_total < 1200 else "7 to 12")
                 skeleton = _build_timeline_skeleton(cues, zh_map)
                 skeleton_block = (
                     f"\nFULL-MOVIE STRUCTURAL ANCHORS (exact cue/timestamp pauses for grounding, do NOT translate these):\n{skeleton}\n"
@@ -1045,20 +1302,7 @@ def translate_movie_with_agy(
                 summary_tail_instruction = (
                     f"{skeleton_block}\n"
                     "AFTER the last `no|zh` line, append one separator line `===SUMMARY===`, then write a compact RAG-ready Simplified Chinese summary strictly grounded in the ACTUAL translated dialogue (use NFO only for character names/premise; never invent acts absent from dialogue; keep actress/actor names strictly consistent with the official name in MOVIE CONTEXT / NFO rather than ad-hoc Chinese transliterations):\n"
-                    "OVERVIEW|<1-2 concise sentences summarizing the whole movie's plot/premise/arc>\n"
-                    "THEME|<题材与人物关系，用 / 分隔，如：双女主校园后宫 / 教师×女学生>\n"
-                    "MOOD|<整体氛围基调，优先选用并组合：轻松愉快 / 甜美可爱 / 搞笑反差 / 暧昧撩人 / 紧张刺激 / 羞耻屈辱 / 压抑背德 / 狂热放纵>\n"
-                    "HEROINE|<女主态度与心理曲线，如：一直积极主动 / 傲娇嘴硬→逐渐软化 / 纯情害羞→步步沦陷 / 全程羞耻忍耐 / 一直抗拒屈辱 / 反客为主·复仇>\n"
-                    "DYNAMICS|<主导权与互动模式，如：女攻男受·痴女主导 / 男强女弱·支配调教 / 双向奔赴 / 多女争宠 / 多男围攻 / 职场上下级压迫>\n"
-                    "CAST|<仅多女主或多关键角色时填写性格/分工反差；单女主常规片填无>\n"
-                    "SETTING|<具体场景地点、服装穿搭、丝袜材质与道具，用 / 分隔>\n"
-                    "PLAY|<具体玩法与台词声线特色，用 / 分隔，如：手交 / 足交 / 口交 / 中出 / 潮吹 / 淫语挑逗 / 贴耳低语 / 播报反差>\n"
-                    "PACING|<节奏与对白密度，如：强剧情·对白密集·铺垫充分 / 企划综艺·搞笑互动多 / 快节奏·直入主题>\n"
-                    "CONTENT_NOTE|<尺度与避雷提示，如：纯爱无雷 / 偏喜剧不压抑 / 含背德NTR（无暴力）/ 含多男羞耻心理刺激>\n"
-                    "HIGHLIGHT|<1句话点出本作与同类片最不同的独特亮点或记忆点>\n"
-                    f"Then list {seg_range} chronological self-contained scene segments covering cues 1..{cues[-1]['no']} (split 35+ min blocks if there is a clear phase/costume/location/plot turn; avoid generic filler):\n"
-                    "<start_no>-<end_no>|【分场标题·地点/装扮】<25-50字自包含简述：含人物、情绪/态度变化、具体玩法与标志性桥段或台词梗>\n"
-                    "No markdown fences, no extra prose."
+                    f"{_build_summary_schema_lines(cues)}"
                 )
 
             def _build_batch_prompt(force_full: bool, *, neutral: bool = False) -> str:
@@ -1092,6 +1336,7 @@ def translate_movie_with_agy(
             tb = time.perf_counter()
             min_expected = max(1, len(b) // 2)
             parsed: dict[int, str] = {}
+            batch_hit_safety = False
             for fmt_attempt in range(3):
                 use_neutral = fmt_attempt > 0
                 prompt = _build_batch_prompt(force_full=use_neutral, neutral=use_neutral)
@@ -1104,6 +1349,8 @@ def translate_movie_with_agy(
                     _save_state(b_idx)
                     raise
                 except AgySafetyBlockedError as sb_exc:
+                    batch_hit_safety = True
+                    had_safety_reset = True
                     log_fn(
                         f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 触发内容拦截 "
                         f"(尝试 {fmt_attempt + 1}/3，切中性上下文重试): {str(sb_exc)[:120]}"
@@ -1119,6 +1366,8 @@ def translate_movie_with_agy(
                 parsed = parse_pipe_translations(trans_text, valid_nos)
                 if len(parsed) >= min_expected:
                     break
+                batch_hit_safety = True
+                had_safety_reset = True
                 preview = resp_text.replace("\n", " ").strip()[:140]
                 log_fn(
                     f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} 异常输出 "
@@ -1128,7 +1377,11 @@ def translate_movie_with_agy(
                 conv_id = None
 
             # Sub-batch fallback if a whole 60-line batch still failed due to safety filter / refusal
+            used_bisection = False
             if len(parsed) < min_expected and len(b) > 15:
+                used_bisection = True
+                batch_hit_safety = True
+                had_safety_reset = True
                 sub_parsed: dict[int, str] = dict(parsed)
                 sub_size = 15
                 log_fn(
@@ -1159,6 +1412,36 @@ def translate_movie_with_agy(
                     parsed = sub_parsed
 
             zh_map.update(parsed)
+
+            # Immediately rescue blocked lines in this batch via DeepSeek API so subsequent
+            # batches' PRECEDING CONTEXT, timeline skeleton, and summary all receive them!
+            if deepseek_fallback and (batch_hit_safety or used_bisection):
+                batch_missing = [c for c in b if not zh_map.get(c["no"])]
+                if batch_missing:
+                    ds_key = _resolve_deepseek_api_key()
+                    if ds_key:
+                        try:
+                            ds_batch = translate_missing_cues_with_deepseek(
+                                batch_missing,
+                                all_cues=cues,
+                                zh_map=zh_map,
+                                context_block=minimal_ctx_block,
+                                api_key=ds_key,
+                                post_fn=deepseek_post_fn,
+                            )
+                            if ds_batch:
+                                parsed.update(ds_batch)
+                                zh_map.update(ds_batch)
+                                deepseek_rescued += len(ds_batch)
+                                log_fn(
+                                    f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} DeepSeek 即时兜底："
+                                    f"{len(ds_batch)}/{len(batch_missing)} 句（已注入后续上下文）"
+                                )
+                        except Exception as exc:
+                            log_fn(
+                                f"  [agy/{target.video_stem}] Batch {b_idx + 1}/{len(batches)} DeepSeek 即时兜底失败：{exc}"
+                            )
+
             _save_state(b_idx + 1)
             dt_b = time.perf_counter() - tb
             log_fn(
@@ -1184,6 +1467,29 @@ def translate_movie_with_agy(
             except Exception as exc:
                 log_fn(f"  [agy/{target.video_stem}] 补漏轮跳过：{exc}")
 
+        # DeepSeek API fallback for any remaining lines blocked by agy content filters
+        still_missing = [c for c in cues if not zh_map.get(c["no"])]
+        if deepseek_fallback and still_missing:
+            ds_key = _resolve_deepseek_api_key()
+            if ds_key:
+                try:
+                    ds_parsed = translate_missing_cues_with_deepseek(
+                        still_missing,
+                        all_cues=cues,
+                        zh_map=zh_map,
+                        context_block=minimal_ctx_block,
+                        api_key=ds_key,
+                        post_fn=deepseek_post_fn,
+                    )
+                    if ds_parsed:
+                        zh_map.update(ds_parsed)
+                        deepseek_rescued += len(ds_parsed)
+                        log_fn(
+                            f"  [agy/{target.video_stem}] DeepSeek API 兜底补全：{len(ds_parsed)}/{len(still_missing)} 句"
+                        )
+                except Exception as exc:
+                    log_fn(f"  [agy/{target.video_stem}] DeepSeek API 兜底失败（保留原文）：{exc}")
+
     missing_final = sum(1 for c in cues if not zh_map.get(c["no"]))
     max_allowed_missing = max(5, int(0.10 * len(cues)))
     if missing_final == len(cues) or missing_final > max_allowed_missing:
@@ -1203,6 +1509,29 @@ def translate_movie_with_agy(
             effort=effort,
             error=f"untranslated cues exceeded threshold ({missing_final}/{len(cues)}); aborted writeback",
         )
+
+    # Ensure downstream RAG summary sees 100% of final translations (including DeepSeek-rescued
+    # lines and pre-reset batches if agy's session was reset mid-movie or final batch lacked summary).
+    if write_summary and deepseek_fallback and (
+        not summary_text or deepseek_rescued > 0 or had_safety_reset
+    ):
+        ds_key = _resolve_deepseek_api_key()
+        if ds_key:
+            try:
+                ds_summary = generate_summary_with_deepseek(
+                    cues,
+                    zh_map,
+                    context_block=ctx_block,
+                    api_key=ds_key,
+                    post_fn=deepseek_post_fn,
+                )
+                if ds_summary:
+                    summary_text = ds_summary
+                    log_fn(
+                        f"  [agy/{target.video_stem}] DeepSeek 基于完整译文重生成摘要 ({len(summary_text)} 字)"
+                    )
+            except Exception as exc:
+                log_fn(f"  [agy/{target.video_stem}] DeepSeek 摘要兜底失败（保留原摘要）：{exc}")
 
     # Atomic writeback (with optional backup of previous DeepSeek SRT)
     target.output_zh_srt.parent.mkdir(parents=True, exist_ok=True)
@@ -1255,6 +1584,7 @@ def translate_movie_with_agy(
         total_cues=len(cues),
         diff_cues=diff_cnt,
         missing_cues=missing_final,
+        deepseek_fallback_cues=deepseek_rescued,
         batches_done=len(batches),
         batches_total=len(batches),
         elapsed_sec=round(time.perf_counter() - t0, 1),

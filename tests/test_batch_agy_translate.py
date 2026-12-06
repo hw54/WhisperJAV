@@ -437,4 +437,170 @@ def test_safety_block_is_not_quota_and_recovers_via_neutral_context(tmp_path: Pa
     assert "明天见" in tgt.output_zh_srt.read_text(encoding="utf-8")
 
 
+def test_timeout_retry_and_deepseek_fallback_rescue_missing_cues(tmp_path: Path, monkeypatch):
+    from whisperjav.batch.agy_translate import _cap_inline_moan_loop
+
+    assert "何回出しちゃったの?" in _cap_inline_moan_loop("あ、" * 30 + "何回出しちゃったの?")
+    assert len(_cap_inline_moan_loop("あ、" * 30 + "何回出しちゃったの?")) < 30
+
+    ja = tmp_path / "DS-001.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nすごい気持ちいい\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-fake")
+
+    call_n = {"n": 0}
+
+    def fake_invoke(cmd, *, cwd, timeout=300.0):
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=300.0)
+        if call_n["n"] == 2:
+            # Returns only cue 1, skips cue 2
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "status": "SUCCESS",
+                    "conversation_id": "c-ok",
+                    "response": "1|早上好\n",
+                    "usage": {"input_tokens": 200, "output_tokens": 20},
+                }),
+                stderr="",
+            )
+        # Repair turn blocked by safety filter
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="A response attempt was blocked by content safety filters",
+        )
+
+    ds_calls: list[dict] = []
+
+    def fake_deepseek_post(payload, *, api_key, timeout=120.0):
+        ds_calls.append(payload)
+        assert api_key == "sk-test-fake"
+        return {"choices": [{"message": {"content": "2|超级舒服"}}]}
+
+    ok_q = AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85)
+    res = translate_movie_with_agy(
+        tgt,
+        batch_size=10,
+        quota_fn=lambda: ok_q,
+        invoke_fn=fake_invoke,
+        deepseek_fallback=True,
+        deepseek_post_fn=fake_deepseek_post,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert res.missing_cues == 0
+    assert res.deepseek_fallback_cues == 1
+    assert len(ds_calls) == 1
+    srt_txt = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "早上好" in srt_txt and "超级舒服" in srt_txt
+
+
+def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path: Path, monkeypatch):
+    ja = tmp_path / "PROP-001.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nすごく熱い\n\n"
+        "3\n00:00:10,000 --> 00:00:12,000\n次はどうする\n\n"
+        "4\n00:00:15,000 --> 00:00:18,000\nまた明日ね\n",
+        encoding="utf-8",
+    )
+    nfo = tmp_path / "PROP-001.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>PROP</title><actor><name>テスト女優</name></actor><plot>原始简介</plot></movie>\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-fake")
+
+    agy_prompts: list[str] = []
+
+    def fake_invoke(cmd, *, cwd, timeout=300.0):
+        prompt = cmd[cmd.index("-p") + 1]
+        agy_prompts.append(prompt)
+        # Batch 1 (cues 1..2): all 3 attempts blocked by content safety filter
+        if "BATCH 1/2" in prompt or "(1..2)" in prompt:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="A response attempt was blocked by content safety filters",
+            )
+        # Batch 2 (cues 3..4): MUST receive DeepSeek's Batch 1 translations in PRECEDING CONTEXT & skeleton!
+        assert "おはよう => 第一句中文" in prompt
+        assert "すごく熱い => 第二句中文" in prompt
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "status": "SUCCESS",
+                "conversation_id": "c-batch2",
+                "response": "3|第三句中文\n4|第四句中文\n",
+                "usage": {"input_tokens": 300, "output_tokens": 40},
+            }),
+            stderr="",
+        )
+
+    ds_payloads: list[dict] = []
+
+    def fake_deepseek_post(payload, *, api_key, timeout=120.0):
+        ds_payloads.append(payload)
+        user_msg = payload["messages"][-1]["content"]
+        if "COMPLETE TRANSLATED DIALOGUE" in user_msg:
+            # Downstream summary call MUST contain BOTH DeepSeek-rescued and agy-translated cues
+            assert "1|第一句中文" in user_msg
+            assert "2|第二句中文" in user_msg
+            assert "3|第三句中文" in user_msg
+            assert "4|第四句中文" in user_msg
+            return {
+                "choices": [{
+                    "message": {
+                        "content": (
+                            "OVERVIEW|完整融合四句译文的剧情总览。\n"
+                            "THEME|测试题材\n"
+                            "1-2|【开场】第一二句互动。\n"
+                            "3-4|【结尾】第三四句收尾。\n"
+                        )
+                    }
+                }]
+            }
+        # In-batch translation rescue for Batch 1 (cues 1..2)
+        return {"choices": [{"message": {"content": "1|第一句中文\n2|第二句中文\n"}}]}
+
+    ok_q = AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85)
+    res = translate_movie_with_agy(
+        tgt,
+        batch_size=2,
+        write_summary=True,
+        update_nfo=True,
+        quota_fn=lambda: ok_q,
+        invoke_fn=fake_invoke,
+        deepseek_fallback=True,
+        deepseek_post_fn=fake_deepseek_post,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert res.missing_cues == 0
+    assert res.deepseek_fallback_cues == 2
+    assert len(ds_payloads) == 2  # 1 in-batch rescue + 1 complete-dialogue summary
+    assert res.summary_path is not None
+    summary_txt = Path(res.summary_path).read_text(encoding="utf-8")
+    assert "完整融合四句译文的剧情总览" in summary_txt
+    assert "00:00:01–00:00:06  【开场】第一二句互动。" in summary_txt
+    nfo_txt = nfo.read_text(encoding="utf-8")
+    assert "完整融合四句译文的剧情总览" in nfo_txt
+    assert "原始简介" in nfo_txt
+
+
+
+
 
