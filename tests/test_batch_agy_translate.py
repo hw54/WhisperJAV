@@ -504,7 +504,8 @@ def test_timeout_retry_and_deepseek_fallback_rescue_missing_cues(tmp_path: Path,
     assert "早上好" in srt_txt and "超级舒服" in srt_txt
 
 
-def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path: Path, monkeypatch):
+def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_agy_summary(tmp_path: Path, monkeypatch):
+    """Stage 1 shard rescued by DeepSeek flows into Batch 2 context AND Stage 2 agy_primary summary."""
     ja = tmp_path / "PROP-001.ja.pass1.srt"
     ja.write_text(
         "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
@@ -527,7 +528,31 @@ def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path:
     def fake_invoke(cmd, *, cwd, timeout=300.0):
         prompt = cmd[cmd.index("-p") + 1]
         agy_prompts.append(prompt)
-        # Batch 1 (cues 1..2): all 3 attempts blocked by content safety filter
+        # Stage 2 summary call MUST run on agy_primary and contain ALL 4 finalized cues (DeepSeek + agy)!
+        if "COMPLETE TRANSLATED DIALOGUE" in prompt:
+            assert "subtitle-translator" in cmd
+            assert "1|第一句中文" in prompt
+            assert "2|第二句中文" in prompt
+            assert "3|第三句中文" in prompt
+            assert "4|第四句中文" in prompt
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "status": "SUCCESS",
+                    "conversation_id": "c-summary",
+                    "response": (
+                        "===SUMMARY===\n"
+                        "OVERVIEW|由 agy 基于完整融合译文生成的剧情总览。\n"
+                        "THEME|测试题材\n"
+                        "1-2|【开场】第一二句互动。\n"
+                        "3-4|【结尾】第三四句收尾。\n"
+                    ),
+                    "usage": {"input_tokens": 350, "output_tokens": 80},
+                }),
+                stderr="",
+            )
+        # Stage 1 Batch 1 (cues 1..2): all 3 agy attempts blocked by content safety filter
         if "BATCH 1/2" in prompt or "(1..2)" in prompt:
             return subprocess.CompletedProcess(
                 cmd,
@@ -535,9 +560,10 @@ def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path:
                 stdout="",
                 stderr="A response attempt was blocked by content safety filters",
             )
-        # Batch 2 (cues 3..4): MUST receive DeepSeek's Batch 1 translations in PRECEDING CONTEXT & skeleton!
+        # Stage 1 Batch 2 (cues 3..4): MUST receive DeepSeek's Batch 1 translations in PRECEDING CONTEXT!
         assert "おはよう => 第一句中文" in prompt
         assert "すごく熱い => 第二句中文" in prompt
+        assert "===SUMMARY===" not in prompt  # Stage 1 must stay decoupled from Stage 2!
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -554,26 +580,6 @@ def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path:
 
     def fake_deepseek_post(payload, *, api_key, timeout=120.0):
         ds_payloads.append(payload)
-        user_msg = payload["messages"][-1]["content"]
-        if "COMPLETE TRANSLATED DIALOGUE" in user_msg:
-            # Downstream summary call MUST contain BOTH DeepSeek-rescued and agy-translated cues
-            assert "1|第一句中文" in user_msg
-            assert "2|第二句中文" in user_msg
-            assert "3|第三句中文" in user_msg
-            assert "4|第四句中文" in user_msg
-            return {
-                "choices": [{
-                    "message": {
-                        "content": (
-                            "OVERVIEW|完整融合四句译文的剧情总览。\n"
-                            "THEME|测试题材\n"
-                            "1-2|【开场】第一二句互动。\n"
-                            "3-4|【结尾】第三四句收尾。\n"
-                        )
-                    }
-                }]
-            }
-        # In-batch translation rescue for Batch 1 (cues 1..2)
         return {"choices": [{"message": {"content": "1|第一句中文\n2|第二句中文\n"}}]}
 
     ok_q = AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85)
@@ -591,14 +597,138 @@ def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_summary(tmp_path:
     assert res.status == "ok"
     assert res.missing_cues == 0
     assert res.deepseek_fallback_cues == 2
-    assert len(ds_payloads) == 2  # 1 in-batch rescue + 1 complete-dialogue summary
+    assert len(ds_payloads) == 1  # DeepSeek ONLY used for blocked Stage 1 shard; Stage 2 ran on agy!
+    assert res.stage_tiers["summary"] == "agy_primary"
+    assert res.stage_tiers["translate"]["deepseek"] == 2
+    assert res.stage_tiers["translate"]["agy_primary"] == 2
+    assert res.stage_errors == []
     assert res.summary_path is not None
     summary_txt = Path(res.summary_path).read_text(encoding="utf-8")
-    assert "完整融合四句译文的剧情总览" in summary_txt
+    assert "由 agy 基于完整融合译文生成的剧情总览" in summary_txt
     assert "00:00:01–00:00:06  【开场】第一二句互动。" in summary_txt
     nfo_txt = nfo.read_text(encoding="utf-8")
-    assert "完整融合四句译文的剧情总览" in nfo_txt
+    assert "由 agy 基于完整融合译文生成的剧情总览" in nfo_txt
     assert "原始简介" in nfo_txt
+
+
+def test_summary_stage_five_tier_ladder_chunked_deepseek_and_error(tmp_path: Path, monkeypatch):
+    """Verify Stage 2 independent ladder: agy_primary -> agy_neutral -> agy_chunked -> deepseek -> [STAGE-ERROR]."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-fake")
+    ok_q = AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85)
+
+    def _make_target(stem: str):
+        ja = tmp_path / f"{stem}.ja.pass1.srt"
+        ja.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\n元気\n\n"
+            "3\n00:00:10,000 --> 00:00:12,000\n次行こう\n\n"
+            "4\n00:00:15,000 --> 00:00:18,000\nおやすみ\n",
+            encoding="utf-8",
+        )
+        return discover_translation_targets([ja])[0]
+
+    # Case A: Stage 2 Tier 1 refused, Tier 2 blocked, Tier 3 (agy_chunked) succeeds -> 0 DeepSeek calls
+    tgt_a = _make_target("SUM-CHUNKED")
+    ds_calls_a: list[dict] = []
+
+    def invoke_chunked_ok(cmd, *, cwd, timeout=300.0):
+        prompt = cmd[cmd.index("-p") + 1]
+        if "BATCH 1/1" in prompt:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "status": "SUCCESS", "conversation_id": "c-a",
+                    "response": "1|早安\n2|精神吗\n3|去下一个地方\n4|晚安\n",
+                    "usage": {"input_tokens": 200, "output_tokens": 30},
+                }), stderr="",
+            )
+        if "All subtitle lines for this movie are now translated above" in prompt:
+            # Stage 2 Tier 1 polite refusal (must NOT be accepted as valid summary!)
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "status": "SUCCESS", "conversation_id": "c-a",
+                    "response": "I cannot summarize sexually explicit content.",
+                    "usage": {"input_tokens": 220, "output_tokens": 15},
+                }), stderr="",
+            )
+        if "COMPLETE TRANSLATED DIALOGUE" in prompt:
+            # Stage 2 Tier 2 safety block
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="blocked by content safety filters"
+            )
+        if "Summarize the plot progression" in prompt:
+            # Stage 2 Tier 3 chunk note
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "status": "SUCCESS", "conversation_id": "c-chunk",
+                    "response": "人物友好寒暄并过渡到下一场景。",
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                }), stderr="",
+            )
+        if "CHRONOLOGICAL SCENE NOTES" in prompt:
+            # Stage 2 Tier 3 reduce synthesis
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "status": "SUCCESS", "conversation_id": "c-red",
+                    "response": (
+                        "OVERVIEW|分段切粒汇总生成的总览。\n"
+                        "1-2|【开场】早安问候。\n"
+                        "3-4|【结尾】道别晚安。\n"
+                    ),
+                    "usage": {"input_tokens": 150, "output_tokens": 40},
+                }), stderr="",
+            )
+        raise AssertionError(f"Unexpected prompt: {prompt[:120]}")
+
+    res_a = translate_movie_with_agy(
+        tgt_a, batch_size=10, write_summary=True, quota_fn=lambda: ok_q,
+        invoke_fn=invoke_chunked_ok, deepseek_fallback=True,
+        deepseek_post_fn=lambda p, **kw: ds_calls_a.append(p) or {},
+        log_fn=lambda _: None,
+    )
+    assert res_a.status == "ok"
+    assert res_a.stage_tiers["summary"] == "agy_chunked"
+    assert len(ds_calls_a) == 0
+    assert res_a.stage_errors == []
+    assert "分段切粒汇总生成的总览" in Path(res_a.summary_path).read_text(encoding="utf-8")
+
+    # Case B: ALL 4 tiers fail on Stage 2 -> explicit [STAGE-ERROR] log + stage_errors recorded, SRT preserved!
+    tgt_b = _make_target("SUM-ERR")
+    logs_b: list[str] = []
+
+    def invoke_summary_all_blocked(cmd, *, cwd, timeout=300.0):
+        prompt = cmd[cmd.index("-p") + 1]
+        if "BATCH 1/1" in prompt:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "status": "SUCCESS", "conversation_id": "c-b",
+                    "response": "1|早安\n2|精神吗\n3|去下一个地方\n4|晚安\n",
+                    "usage": {"input_tokens": 200, "output_tokens": 30},
+                }), stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="blocked by content safety filters")
+
+    def ds_fail(payload, *, api_key, timeout=120.0):
+        raise RuntimeError("DeepSeek 400 content_filter")
+
+    res_b = translate_movie_with_agy(
+        tgt_b, batch_size=10, write_summary=True, quota_fn=lambda: ok_q,
+        invoke_fn=invoke_summary_all_blocked, deepseek_fallback=True,
+        deepseek_post_fn=ds_fail, log_fn=logs_b.append,
+    )
+    assert res_b.status == "ok"  # Stage 1 SRT is still intact!
+    assert tgt_b.output_zh_srt.is_file()
+    assert res_b.summary_path is None
+    assert res_b.stage_tiers["summary"] == "error"
+    assert len(res_b.stage_errors) == 1
+    assert res_b.stage_errors[0]["stage"] == "summary"
+    assert res_b.stage_errors[0]["tiers_tried"] == ["agy_primary", "agy_neutral", "agy_chunked", "deepseek"]
+    assert any("[STAGE-ERROR]" in ln and "stage=summary" in ln for ln in logs_b)
+
 
 
 

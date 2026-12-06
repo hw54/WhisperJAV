@@ -900,8 +900,18 @@ class StagedTranslationDaemon:
         if res.status != "ok":
             item.status = "failed"
             item.error = res.error or f"status={res.status}"
+            self.log(
+                f"[STAGE-ERROR][Tx-Daemon] ❌ {item.actress} / {item.video_stem} 翻译中止：{item.error}"
+                + (f" | stage_errors={res.stage_errors}" if getattr(res, "stage_errors", None) else "")
+            )
             manifest.save(self.manifest_path)
             return
+
+        if getattr(res, "stage_errors", None):
+            self.log(
+                f"[STAGE-ERROR][Tx-Daemon] ⚠️ {item.actress} / {item.video_stem} 已完成主输出但存在 "
+                f"{len(res.stage_errors)} 项阶段错误（待排查）：{res.stage_errors}"
+            )
 
         item.status = "translated"
         item.total_cues = res.total_cues
