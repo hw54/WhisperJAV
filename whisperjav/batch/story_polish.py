@@ -41,7 +41,7 @@ _INLINE_GLOSS_RE = re.compile(
     r"\s*[（(](?:原意|注[:：]?|本句原音频|原文吐字|原文残缺|按上下文|听不清|抽泣|哽咽|喘息|娇喘|呻吟|高潮|轻笑|苦笑|叹气)[^）)]*[）)]\s*"
 )
 _LEAKED_SPEAKER_PREFIX_RE = re.compile(r"^\s*[\[【][^\]】]{1,12}[\]】]\s*")
-_LEAKED_DUAL_ASR_HINT_RE = re.compile(r"\s*【別聴[:：][^】]*】\s*")
+_LEAKED_DUAL_ASR_HINT_RE = re.compile(r"\s*[【\[]\s*(?:別聴|别听|別听|别聴)\s*[:：][^】\]]*[】\]]\s*")
 _CJK_STRAY_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff]) (?=[\u4e00-\u9fff])")
 _CJK_PUNCT_STRAY_SPACE_RE = re.compile(r"(?<=[，。！？、；：…])[ \t]+(?=[\u4e00-\u9fff“「『（])")
 _INLINE_SPEAKER_DASH_RE = re.compile(r"(?<=[。！？…?!])\s+-\s+")

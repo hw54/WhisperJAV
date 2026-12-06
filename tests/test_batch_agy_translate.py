@@ -72,13 +72,16 @@ def test_cjk_punctuation_stray_space_cleanup(tmp_path: Path):
     srt = tmp_path / "sample.srt"
     srt.write_text(
         "1\n00:00:01,000 --> 00:00:03,000\n老板也是博多人…… 会做正宗博多菜。\n\n"
-        "2\n00:00:04,000 --> 00:00:06,000\n- 啊，好喝…\n- 你喝太多了吧。\n",
+        "2\n00:00:04,000 --> 00:00:06,000\n- 啊，好喝…\n- 你喝太多了吧。\n\n"
+        "3\n00:00:07,000 --> 00:00:09,000\n我这边先走了。【别听：那我先走了】\n",
         encoding="utf-8",
     )
     clean_leaked_context_tags_in_srt(srt, wrap_long_lines=False)
     txt = srt.read_text(encoding="utf-8")
     assert "博多人……会做正宗博多菜。" in txt
     assert "- 啊，好喝…\n- 你喝太多了吧。" in txt
+    assert "我这边先走了。" in txt
+    assert "别听" not in txt
 
 
 def test_estimate_nominal_api_cost():
