@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -79,8 +80,16 @@ def test_normalize_url_and_resolve_env_file(tmp_path: Path, monkeypatch):
     assert base2 == "https://alt.example/v1beta/models"
     assert key2 == "sk-override"
     assert DEFAULT_GEMINI_API_BASE == "https://www.mnapi.com"
-    assert DEFAULT_TRANSLATION_PROFILE == "hybrid"
+    assert DEFAULT_TRANSLATION_PROFILE == "grok"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+
+    p_grok = resolve_translation_profile("grok")
+    assert p_grok["model"] == "grok-4.5-nsfw"
+    assert p_grok["editor_model"] is None and p_grok["summary_model"] == "grok-4.5-nsfw"
+    assert p_grok["enable_polish"] is False and p_grok["batch_size"] == 120
+
+    p_grok_pol = resolve_translation_profile("grok", enable_polish=True)
+    assert p_grok_pol["editor_model"] == "grok-4.5-nsfw" and p_grok_pol["enable_polish"] is True
 
     p_hyb = resolve_translation_profile("hybrid")
     assert p_hyb["model"] == "gemini-3.5-flash-lite"
@@ -564,6 +573,7 @@ def test_hybrid_profile_runs_flash_lite_draft_neon_p4_and_cached_summary(tmp_pat
 
     res = translate_movie_with_gemini(
         tgt,
+        profile="hybrid",
         api_base="https://www.mnapi.com",
         api_key="sk-test",
         write_summary=True,
@@ -586,3 +596,144 @@ def test_hybrid_profile_runs_flash_lite_draft_neon_p4_and_cached_summary(tmp_pat
     assert "- 居然考30分……\n- 对不起。" in srt_txt
     assert "龟头流出来了哦。" in srt_txt
     assert "共享缓存摘要" in Path(res.summary_path).read_text(encoding="utf-8")
+
+
+def test_grok_profile_with_polish_and_summary(tmp_path):
+    """profile=grok with enable_polish=True runs Grok streaming Stage 1 + Stage 1.5 P4 + Stage 2 summary."""
+    dual = tmp_path / "GROK-001.dual_asr.json"
+    dual.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "items": [
+                    {"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "もうこんな30点…すみません", "asr2": ""},
+                    {"no": 2, "ts": "00:00:04,000 --> 00:00:06,000", "asr1": "先っぽから出てるよ", "asr2": ""},
+                    {"no": 3, "ts": "00:00:07,000 --> 00:00:09,000", "asr1": "また明日ね", "asr2": ""},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([dual])[0]
+    seen_models: list[str] = []
+
+    def fake_grok_stream(url, payload, *, api_key, timeout=240.0):
+        assert url.endswith("/v1/chat/completions")
+        seen_models.append(payload["model"])
+        user_txt = payload["messages"][-1]["content"]
+        if "SUBTITLE DRAFT" in user_txt:
+            assert " | H:" not in user_txt  # H:hiragana stripped in lean Stage 1.5
+            return (
+                "（顶圈）\n1|- 居然考30分…… // - 对不起。\n2|龟头流出来了哦。\n",
+                {"prompt_tokens": 500, "completion_tokens": 40},
+            )
+        if "===SUMMARY===" in user_txt:
+            return (
+                "（顶圈）\n===SUMMARY===\nOVERVIEW|Grok摘要测试。\n1-3|【开场】师生互动。\n",
+                {"prompt_tokens": 600, "completion_tokens": 50},
+            )
+        return (
+            "（顶圈）「翻译」\n1|居然考30分……对不起。\n2|前端流出来了哦。\n3|明天见。\n",
+            {"prompt_tokens": 400, "completion_tokens": 45},
+        )
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="grok",
+        enable_polish=True,
+        api_base="https://www.mnapi.com",
+        api_key="sk-grok-test",
+        write_summary=True,
+        grok_stream_fn=fake_grok_stream,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert res.profile == "grok"
+    assert res.model == "grok-4.5-nsfw"
+    assert res.editor_model == "grok-4.5-nsfw"
+    assert res.polish_edits == 2
+    assert seen_models == ["grok-4.5-nsfw", "grok-4.5-nsfw", "grok-4.5-nsfw"]
+    srt_txt = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "- 居然考30分……\n- 对不起。" in srt_txt
+    assert "龟头流出来了哦。" in srt_txt
+    assert "Grok摘要测试" in Path(res.summary_path).read_text(encoding="utf-8")
+
+
+def test_grok_http500_compliance_bisects_then_deepseek_rescues(tmp_path, monkeypatch):
+    """Repeated HTTP 500 compliance block on Grok bisects into 15-cue chunks and uses DeepSeek ONLY for blocked chunk."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-test")
+    dual = tmp_path / "GROK-500.dual_asr.json"
+    cues = [
+        {"no": i, "ts": f"00:00:{i:02d},000 --> 00:00:{i:02d},900", "asr1": f"セリフ{i}", "asr2": ""}
+        for i in range(1, 31)
+    ]
+    dual.write_text(json.dumps({"schema_version": 1, "items": cues}, ensure_ascii=False), encoding="utf-8")
+    tgt = discover_translation_targets([dual])[0]
+
+    def fake_grok_stream(url, payload, *, api_key, timeout=240.0):
+        user_txt = payload["messages"][-1]["content"]
+        # Full 30-cue batch OR chunk containing line 20 triggers mnapi.com HTTP 500 compliance block
+        if "20|セリフ20" in user_txt:
+            raise urllib.error.HTTPError(url, 500, "Internal Server Error", hdrs=None, fp=None)
+        # First 15-cue sub-batch (1..15) passes cleanly on Grok!
+        lines = [f"{i}|Grok译文{i}" for i in range(1, 16)]
+        return "\n".join(lines), {"prompt_tokens": 300, "completion_tokens": 80}
+
+    def fake_ds_post(payload, *, api_key, timeout=120.0):
+        lines = [f"{i}|DS兜底{i}" for i in range(16, 31)]
+        return {"choices": [{"message": {"content": "\n".join(lines)}}]}
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="grok",
+        api_base="https://www.mnapi.com",
+        api_key="sk-grok-test",
+        batch_size=30,
+        grok_stream_fn=fake_grok_stream,
+        deepseek_post_fn=fake_ds_post,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert res.missing_cues == 0
+    assert res.stage_tiers["translate"]["gemini_chunked"] == 15
+    assert res.stage_tiers["translate"]["deepseek"] == 15
+    srt_txt = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "Grok译文1" in srt_txt and "DS兜底20" in srt_txt
+
+
+def test_grok_transient_outage_saves_checkpoint_without_deepseek(tmp_path, monkeypatch):
+    """Non-compliance transient outage (e.g. timeout/502) does NOT jump to DeepSeek; saves per-movie checkpoint."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-test")
+    dual = tmp_path / "GROK-NET.dual_asr.json"
+    cues = [
+        {"no": i, "ts": f"00:00:{i:02d},000 --> 00:00:{i:02d},900", "asr1": f"台詞{i}", "asr2": ""}
+        for i in range(1, 7)
+    ]
+    dual.write_text(json.dumps({"schema_version": 1, "items": cues}, ensure_ascii=False), encoding="utf-8")
+    tgt = discover_translation_targets([dual])[0]
+    ds_called = False
+
+    def fake_grok_stream(url, payload, *, api_key, timeout=240.0):
+        raise TimeoutError("relay read timed out")
+
+    def fake_ds_post(payload, *, api_key, timeout=120.0):
+        nonlocal ds_called
+        ds_called = True
+        return {"choices": [{"message": {"content": "1|x"}}]}
+
+    with pytest.raises(RuntimeError, match="transient error"):
+        translate_movie_with_gemini(
+            tgt,
+            profile="grok",
+            api_base="https://www.mnapi.com",
+            api_key="sk-grok-test",
+            grok_stream_fn=fake_grok_stream,
+            deepseek_post_fn=fake_ds_post,
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    assert ds_called is False
+    assert tgt.output_zh_srt.with_suffix(".gemini_state.json").is_file()

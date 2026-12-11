@@ -26,7 +26,9 @@ from .gemini_translate import (
     TranslationTarget,
     has_completed_tx_meta,
     inject_summary_into_nfo,
+    is_grok_model,
     resolve_gemini_api_config,
+    resolve_grok_api_config,
     resolve_translation_profile,
     translate_movie_with_gemini,
 )
@@ -913,7 +915,10 @@ class StagedTranslationDaemon:
     def run(self) -> int:
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         manifest = TxManifest.load(self.manifest_path)
-        resolved_base, _ = resolve_gemini_api_config(api_base=self.api_base, api_key=self.api_key)
+        if is_grok_model(self.model):
+            resolved_base, _ = resolve_grok_api_config(api_base=self.api_base, api_key=self.api_key)
+        else:
+            resolved_base, _ = resolve_gemini_api_config(api_base=self.api_base, api_key=self.api_key)
 
         self.log(
             f"[Tx-Daemon] 启动独立翻译批处理 | 档位={self.profile} (Stage1={self.model} bs={self.batch_size}, "
@@ -1009,10 +1014,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--profile",
         default=DEFAULT_TRANSLATION_PROFILE,
         choices=tuple(sorted(TRANSLATION_PROFILES)),
-        help="Hot-switchable quality/cost profile: hybrid (default: flash-3.5-lite draft + neon P4 polish & cached summary), neon (pure gemini-4-neon), fast (pure flash-3.5-lite).",
+        help="Hot-switchable quality/cost profile: grok (default: lean grok-4.5-nsfw full movie), hybrid (flash-3.5-lite draft + neon P4 polish & cached summary), neon (pure gemini-4-neon), fast (pure flash-3.5-lite).",
     )
-    parser.add_argument("--api-base", default=None, help="Gemini API base URL (default: env or https://www.mnapi.com).")
-    parser.add_argument("--api-key", default=None, help="Gemini API key (default: env or ~/.config/WhisperJAV/gemini_site.env).")
+    parser.add_argument("--api-base", default=None, help="API base URL (default: env or https://www.mnapi.com).")
+    parser.add_argument("--api-key", default=None, help="API key (default: env or ~/.config/WhisperJAV/{grok,gemini}_site.env).")
     parser.add_argument("--model", default=None, help="Override Stage 1 draft model ID (default: from --profile).")
     parser.add_argument("--editor-model", default=None, help="Override Stage 1.5 P4 Chief Editor model ID (default: from --profile).")
     parser.add_argument("--summary-model", default=None, help="Override Stage 2 summary model ID (default: from --profile).")
@@ -1021,6 +1026,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable Stage 1.5 sparse P4 Chief Editor pass (default: from --profile).",
+    )
+    parser.add_argument(
+        "--grok-polish",
+        action="store_true",
+        default=False,
+        help="Convenience flag to enable 1-pass grok-4.5-nsfw Stage 1.5 P4 polish (equivalent to --polish on --profile grok).",
     )
     parser.add_argument(
         "--thinking-budget",
@@ -1089,7 +1100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         editor_model=args.editor_model,
         summary_model=args.summary_model,
-        enable_polish=args.polish,
+        enable_polish=(True if args.grok_polish else args.polish),
         thinking_budget=args.thinking_budget,
         batch_size=args.batch_size,
         upgrade_deepseek=args.upgrade_deepseek,

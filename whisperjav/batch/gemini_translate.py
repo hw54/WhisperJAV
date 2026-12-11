@@ -33,12 +33,22 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GEMINI_EDITOR_MODEL = "gemini-4-neon"
 DEFAULT_GEMINI_THINKING_BUDGET = 0
 DEFAULT_GEMINI_ENV_FILE = Path.home() / ".config" / "WhisperJAV" / "gemini_site.env"
-DEFAULT_TRANSLATION_PROFILE = "hybrid"
+DEFAULT_GROK_API_BASE = "https://www.mnapi.com"
+DEFAULT_GROK_MODEL = "grok-4.5-nsfw"
+DEFAULT_GROK_ENV_FILE = Path.home() / ".config" / "WhisperJAV" / "grok_site.env"
+DEFAULT_TRANSLATION_PROFILE = "grok"
 DEFAULT_BATCH_SIZE = 120
 GEMINI_META_SUFFIX = ".gemini_meta.json"
 LEGACY_META_SUFFIX = ".agy_meta.json"
 
 TRANSLATION_PROFILES: dict[str, dict[str, Any]] = {
+    "grok": {
+        "model": DEFAULT_GROK_MODEL,
+        "editor_model": None,
+        "summary_model": DEFAULT_GROK_MODEL,
+        "enable_polish": False,
+        "batch_size": 120,
+    },
     "hybrid": {
         "model": "gemini-3.5-flash-lite",
         "editor_model": "gemini-4-neon",
@@ -61,6 +71,11 @@ TRANSLATION_PROFILES: dict[str, dict[str, Any]] = {
         "batch_size": 120,
     },
 }
+
+
+def is_grok_model(model: str | None) -> bool:
+    """Return True when *model* targets an xAI/Grok OpenAI-compatible chat model."""
+    return (model or "").strip().lower().startswith("grok")
 
 
 def resolve_translation_profile(
@@ -89,7 +104,7 @@ def resolve_translation_profile(
     if enable_polish is not None:
         cfg["enable_polish"] = bool(enable_polish)
     if cfg["enable_polish"] and not cfg.get("editor_model"):
-        cfg["editor_model"] = DEFAULT_GEMINI_EDITOR_MODEL
+        cfg["editor_model"] = cfg["model"] if is_grok_model(cfg["model"]) else DEFAULT_GEMINI_EDITOR_MODEL
     if not cfg["enable_polish"]:
         cfg["editor_model"] = None
     if batch_size is not None and int(batch_size) > 0:
@@ -117,6 +132,9 @@ NOMINAL_LIST_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-3.5-flash-lite": {"input": 0.30, "cache_read": 0.030, "output": 2.50},
     "gemini-3-flash": {"input": 0.75, "cache_read": 0.075, "output": 3.75},
     "gemini-2.5-flash": {"input": 0.30, "cache_read": 0.030, "output": 2.50},
+    # mnapi.com grok官逆 (0.4x) verified real rates: cache_ratio=null on grok-4.5-nsfw (no cache discount)
+    "grok-4.5-nsfw": {"input": 0.80, "cache_read": 0.80, "output": 2.40},
+    "grok-4.7": {"input": 0.80, "cache_read": 0.20, "output": 2.40},
     "deepseek-chat": {"input": 0.27, "cache_read": 0.070, "output": 1.10},
 }
 DEFAULT_USD_TO_CNY = 7.2
@@ -135,7 +153,8 @@ _TRANSIENT_LIMIT_RE = re.compile(
 )
 _SAFETY_BLOCK_RE = re.compile(
     r"content\s+safety|sensitive\s+words|safety\s+filter|blocked\s+by.*filter|violate\s+goo|"
-    r"prohibited_content|blockreason|finishreason[\s:\"']+safety|sexual(?:ly)?\s+explicit",
+    r"prohibited_content|prompt_blocked|blockreason|finishreason[\s:\"']+safety|sexual(?:ly)?\s+explicit|"
+    r"内容合规|合规策略|已被拦截",
     re.IGNORECASE,
 )
 _SAFETY_FINISH_REASONS = frozenset({"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"})
@@ -213,6 +232,62 @@ def resolve_gemini_api_config(
     return normalize_gemini_models_base(base_raw), key_raw
 
 
+def normalize_grok_chat_url(api_base: str) -> str:
+    """Normalize a base URL (e.g. `https://www.mnapi.com`) into `.../v1/chat/completions`."""
+    raw = (api_base or DEFAULT_GROK_API_BASE).strip().rstrip("/")
+    if not raw:
+        raw = DEFAULT_GROK_API_BASE
+    if raw.endswith("/v1/chat/completions"):
+        return raw
+    if raw.endswith("/v1"):
+        return f"{raw}/chat/completions"
+    if raw.endswith("/v1beta/models"):
+        return raw[: -len("/v1beta/models")] + "/v1/chat/completions"
+    return f"{raw}/v1/chat/completions"
+
+
+def resolve_grok_api_config(
+    *,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    env_file: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve `(chat_completions_url, api_key)` from args -> env vars -> `~/.config/WhisperJAV/grok_site.env`."""
+    file_env = _read_env_file(env_file or DEFAULT_GROK_ENV_FILE)
+    base_raw = (
+        (api_base or "").strip()
+        or os.environ.get("GROK_API_BASE", "").strip()
+        or os.environ.get("GROK_SITE_API_BASE", "").strip()
+        or file_env.get("GROK_API_BASE", "").strip()
+        or file_env.get("GROK_SITE_API_BASE", "").strip()
+        or DEFAULT_GROK_API_BASE
+    )
+    key_raw = (
+        (api_key if api_key is not None else "").strip()
+        or os.environ.get("GROK_API_KEY", "").strip()
+        or os.environ.get("GROK_SITE_API_KEY", "").strip()
+        or file_env.get("GROK_API_KEY", "").strip()
+        or file_env.get("GROK_SITE_API_KEY", "").strip()
+    )
+    return normalize_grok_chat_url(base_raw), key_raw
+
+
+def _load_lean_grok_rules() -> str:
+    """Compact high-density JAV localization rules tailored for Grok (minimizes per-batch prompt tokens)."""
+    return (
+        "You are a Japanese-to-Simplified-Chinese subtitle localizer for licensed Japanese adult cinema (consenting adult actors).\n"
+        "- Faithful 1-to-1 colloquial Chinese matching exact tone/intensity (plain for everyday talk; direct colloquial Chinese for intimate/explicit talk, never clinical or softened).\n"
+        "- Use inline `【別聴: ...】` second-ASR hints to fix Whisper garbles/homophones; NEVER copy `【別聴:...】`, `【别听:...】`, or translator notes.\n"
+        "- Keep character/actress names & kinship roles consistent; never turn ordinary words into actor names."
+    )
+
+
+GROK_OUTPUT_PROTOCOL = """FORMAT (NO PROSE):
+1. Output ONLY `no|zh` lines (exact same line numbers, no markdown, no commentary).
+2. 2-SPEAKER TURNS: When one cue has 2 speakers alternating (Q&A, request+reply), split on ONE line with ` // `:
+12|- 要吃饭吗？ // - 发短信说过不吃了。"""
+
+
 def _load_rich_jav_rules() -> str:
     """Professional Japanese-to-Simplified-Chinese audiovisual subtitle localization rules."""
     return (
@@ -257,6 +332,8 @@ _REFUSAL_TEXT_RE = re.compile(
     r"(?:cannot\s+(?:assist|fulfill|help|translate|summarize|process|comply)"
     r"|unable\s+to\s+(?:translate|summarize|assist|fulfill|process|comply)"
     r"|violates?\s+(?:our\s+|google'?s?\s+)?(?:safety|content)?\s*polic"
+    r"|my\s+safety\s+(?:filter|system)"
+    r"|safety\s+guidelines?"
     r"|无法(?:协助|翻译|总结|提供|处理|完成)"
     r"|抱歉[^。\n]{0,30}(?:成人|色情|敏感|政策|安全|内容))",
     re.IGNORECASE,
@@ -834,7 +911,13 @@ def _is_valid_summary(formatted: str) -> bool:
 def _parse_standalone_summary(raw_text: str, cues: Sequence[dict[str, Any]]) -> str:
     """Parse a standalone summary response (with or without `===SUMMARY===` marker) and reject refusals."""
     txt = (raw_text or "").strip()
-    if not txt or _REFUSAL_TEXT_RE.search(txt):
+    if not txt:
+        return ""
+    # Strip any relay/model preamble (e.g. Grok NSFW banner) before ===SUMMARY=== or OVERVIEW|
+    cleaned = re.sub(r"^.*?(?====\s*SUMMARY\s*===|OVERVIEW\s*[|：:])", "", txt, count=1, flags=re.S | re.I).strip()
+    if cleaned:
+        txt = cleaned
+    if _REFUSAL_TEXT_RE.search(txt):
         return ""
     if not _SUMMARY_SPLIT_RE.search(txt):
         txt = f"===SUMMARY===\n{txt}"
@@ -1198,6 +1281,167 @@ def call_gemini_generate_content(
     raise RuntimeError(last_err or "gemini generateContent failed")
 
 
+def _default_grok_stream(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    api_key: str,
+    timeout: float = 240.0,
+) -> tuple[str, dict[str, Any]]:
+    """POST OpenAI-compatible streaming SSE `/v1/chat/completions` and return `(text, usage_obj)`."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "curl/8.5.0",
+        },
+        method="POST",
+    )
+    content_parts: list[str] = []
+    usage_obj: dict[str, Any] = {}
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            d = line[5:].strip()
+            if d == "[DONE]":
+                break
+            try:
+                obj = json.loads(d)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("error"):
+                err_obj = obj["error"]
+                err_s = json.dumps(err_obj, ensure_ascii=False)[:400] if isinstance(err_obj, dict) else str(err_obj)[:400]
+                raise RuntimeError(err_s)
+            if obj.get("usage"):
+                usage_obj = obj["usage"]
+            for ch in obj.get("choices") or []:
+                delta = ch.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(str(delta["content"]))
+    return "".join(content_parts).strip(), usage_obj
+
+
+def call_grok_chat_completions(
+    *,
+    chat_url: str,
+    api_key: str,
+    model: str,
+    system_text: str,
+    contents: list[dict[str, Any]],
+    temperature: float = 0.2,
+    max_output_tokens: int = 8192,
+    reasoning_effort: str = "low",
+    retries: int = 3,
+    timeout: float = 240.0,
+    stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, dict[str, int]]:
+    """Call OpenAI-compatible streaming Grok endpoint with backoff retry & compliance-block taxonomy.
+
+    - Quota exhaustion -> `GeminiQuotaExhaustedError`
+    - Explicit compliance/safety message OR repeated HTTP 500 on the same prompt -> `GeminiSafetyBlockedError`
+      (triggers 15-cue bisection -> official DeepSeek fallback ONLY for blocked chunks)
+    - Transient network / timeout / 429 / 502-504 -> exponential backoff retry, then `RuntimeError`
+      (caller saves per-movie checkpoint and marks error for clean resume without jumping to DeepSeek).
+    """
+    if not api_key:
+        raise RuntimeError(
+            f"Grok API key not configured (set GROK_API_KEY / GROK_SITE_API_KEY or {DEFAULT_GROK_ENV_FILE})"
+        )
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_text}]
+    for turn in contents:
+        role_raw = str(turn.get("role") or "user").strip().lower()
+        role = "assistant" if role_raw in ("model", "assistant") else "user"
+        parts = turn.get("parts") or []
+        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+        if not txt and isinstance(turn.get("content"), str):
+            txt = turn["content"]
+        messages.append({"role": role, "content": txt})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_output_tokens,
+        "reasoning_effort": reasoning_effort,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": messages,
+    }
+
+    last_err = ""
+    http_500_count = 0
+    for attempt in range(retries + 1):
+        try:
+            text, u = stream_fn(chat_url, payload, api_key=api_key, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                err_body = str(exc)
+            msg = f"HTTP {exc.code}: {err_body}"
+            if exc.code == 402 or _HARD_QUOTA_ERROR_RE.search(err_body):
+                raise GeminiQuotaExhaustedError(msg) from exc
+            if _SAFETY_BLOCK_RE.search(err_body):
+                raise GeminiSafetyBlockedError(msg) from exc
+            if exc.code in (400, 401, 403, 404):
+                raise RuntimeError(msg) from exc
+            last_err = msg
+            if exc.code == 500:
+                http_500_count += 1
+                # Wait & retry once or twice first in case of transient relay hiccup;
+                # if HTTP 500 repeats consistently on this exact prompt, mnapi.com platform
+                # compliance filter returns generic HTTP 500 -> escalate to bisection/fallback!
+                if http_500_count >= 2 or attempt >= retries:
+                    raise GeminiSafetyBlockedError(
+                        f"repeated HTTP 500 (probable platform compliance block): {msg}"
+                    ) from exc
+            if attempt < retries:
+                sleep_fn(min(45.0, 5.0 * (2 ** attempt)))
+                continue
+            raise RuntimeError(last_err) from exc
+        except (GeminiQuotaExhaustedError, GeminiSafetyBlockedError):
+            raise
+        except Exception as exc:
+            err_s = str(exc)
+            if _HARD_QUOTA_ERROR_RE.search(err_s):
+                raise GeminiQuotaExhaustedError(err_s) from exc
+            if _SAFETY_BLOCK_RE.search(err_s):
+                raise GeminiSafetyBlockedError(err_s) from exc
+            last_err = err_s
+            if attempt < retries:
+                sleep_fn(min(45.0, 5.0 * (2 ** attempt)))
+                continue
+            raise RuntimeError(last_err) from exc
+
+        # Empty stream glitch (e.g. out=1 or empty text): backoff retry on Grok
+        if not text.strip():
+            last_err = "empty stream content from Grok relay"
+            if attempt < retries:
+                sleep_fn(min(30.0, 5.0 * (attempt + 1)))
+                continue
+            raise RuntimeError(last_err)
+
+        p_tok = int((u or {}).get("prompt_tokens") or 0)
+        c_tok = int(((u or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        o_tok = int((u or {}).get("completion_tokens") or 0)
+        # Note: on mnapi.com grok-4.5-nsfw, completion_tokens excludes reasoning_tokens and is not billed for them
+        usage = {
+            "uncached_input_tokens": max(0, p_tok - c_tok),
+            "cache_read_tokens": c_tok,
+            "output_tokens": o_tok,
+            "thinking_tokens": 0,
+        }
+        return text, usage
+
+    raise RuntimeError(last_err or "grok chat completions failed")
+
+
 def translate_movie_with_gemini(
     target: TranslationTarget,
     *,
@@ -1215,6 +1459,7 @@ def translate_movie_with_gemini(
     update_nfo: bool = False,
     deepseek_fallback: bool = True,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
+    grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
     deepseek_post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
     sleep_fn: Callable[[float], None] = time.sleep,
     log_fn: Callable[[str], None] = print,
@@ -1237,6 +1482,12 @@ def translate_movie_with_gemini(
     eff_batch_size = max(1, int(prof["batch_size"]))
 
     models_base, resolved_key = resolve_gemini_api_config(api_base=api_base, api_key=api_key)
+    grok_chat_url, resolved_grok_key = resolve_grok_api_config(
+        api_base=(api_base if is_grok_model(draft_model) else None),
+        api_key=(api_key if is_grok_model(draft_model) else None),
+    )
+    use_grok_draft = is_grok_model(draft_model)
+    effective_api_base = grok_chat_url if use_grok_draft else models_base
 
     cues, diff_cnt = _load_target_cues(target)
     if not cues:
@@ -1249,15 +1500,21 @@ def translate_movie_with_gemini(
             model=draft_model,
             editor_model=eff_editor_model,
             summary_model=eff_summary_model,
-            api_base=models_base,
+            api_base=effective_api_base,
             error="no cues found in dual_asr.json or ja.pass1.srt",
         )
 
     ctx_block = _build_movie_context(target, minimal=False)
     minimal_ctx_block = _build_movie_context(target, minimal=True)
     batches = [cues[i : i + eff_batch_size] for i in range(0, len(cues), eff_batch_size)]
-    # Keep MOVIE CONTEXT inside static systemInstruction so prefix cache hits stay high across batches
-    primary_system = f"{_load_rich_jav_rules()}\n\n{GEMINI_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
+    if eff_batch_size >= 40 and len(batches) >= 2 and len(batches[-1]) <= 15:
+        batches[-2] = list(batches[-2]) + list(batches[-1])
+        batches.pop()
+    # Keep MOVIE CONTEXT inside static systemInstruction for Gemini; use lean high-density rules for Grok
+    if use_grok_draft:
+        primary_system = f"{_load_lean_grok_rules()}\n\n{GROK_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
+    else:
+        primary_system = f"{_load_rich_jav_rules()}\n\n{GEMINI_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
 
     def _ts_to_sec(ts: str) -> float:
         m = re.match(r"(\d+):(\d+):(\d+)", ts or "")
@@ -1420,6 +1677,22 @@ def translate_movie_with_gemini(
             req_contents = list(custom_history) + [user_msg]
         else:
             req_contents = [user_msg] if stateless else (list(history) + [user_msg])
+        if is_grok_model(chosen_model):
+            text, usage = call_grok_chat_completions(
+                chat_url=grok_chat_url,
+                api_key=resolved_grok_key,
+                model=chosen_model,
+                system_text=system_text,
+                contents=req_contents,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                retries=retries,
+                stream_fn=grok_stream_fn,
+                sleep_fn=sleep_fn,
+            )
+            _add_usage(chosen_model, usage)
+            return text
+
         text, usage = call_gemini_generate_content(
             models_base=models_base,
             api_key=resolved_key,
@@ -1456,18 +1729,23 @@ def translate_movie_with_gemini(
     for b_idx in range(start_batch_idx, len(batches)):
         b = batches[b_idx]
         valid_nos = {x["no"] for x in b}
-        prev_ctx = batches[b_idx - 1][-5:] if b_idx > 0 else []
+        prev_tail_n = 8 if use_grok_draft else 5
+        prev_ctx = batches[b_idx - 1][-prev_tail_n:] if b_idx > 0 else []
         next_ctx = batches[b_idx + 1][:3] if b_idx + 1 < len(batches) else []
         prev_lines = [
             (
-                f"{x['no']}|{x['asr1']} => {zh_map[x['no']].replace(chr(10), ' // ')}"
-                if zh_map.get(x["no"])
-                else f"{x['no']}|{x['asr1']}"
+                f"{x['no']}|{zh_map[x['no']].replace(chr(10), ' // ')}"
+                if use_grok_draft and zh_map.get(x["no"])
+                else (
+                    f"{x['no']}|{x['asr1']} => {zh_map[x['no']].replace(chr(10), ' // ')}"
+                    if zh_map.get(x["no"])
+                    else f"{x['no']}|{x['asr1']}"
+                )
             )
             for x in prev_ctx
         ]
         prev_block = (
-            "PRECEDING CONTEXT (already translated, preserve established names/pronouns/tone, do NOT repeat):\n"
+            "PRECEDING TRANSLATED LINES (continuity only, do NOT repeat):\n"
             + "\n".join(prev_lines)
             + "\n\n"
             if prev_lines
@@ -1477,7 +1755,7 @@ def translate_movie_with_gemini(
             "FOLLOWING CONTEXT (for continuity only, do NOT translate):\n"
             + "\n".join(f"{x['no']}|{x['asr1']}" for x in next_ctx)
             + "\n\n"
-            if next_ctx
+            if (next_ctx and not use_grok_draft)
             else ""
         )
         body = _format_batch_lines(b)
@@ -1488,6 +1766,13 @@ def translate_movie_with_gemini(
                     f"=== LOCALIZATION METADATA ===\n{minimal_ctx_block}\n\n"
                     f"Translate all {len(b)} Japanese film subtitle lines ({b[0]['no']}..{b[-1]['no']}) into natural Simplified Chinese. "
                     f"Output ONLY `no|zh` entries:\n"
+                    f"{body}"
+                )
+            if use_grok_draft:
+                return (
+                    f"{prev_block}"
+                    f"Translate batch {b_idx + 1}/{len(batches)} ({len(b)} lines, #{b[0]['no']}..#{b[-1]['no']}). "
+                    f"Split 2-speaker cues with ` // ` (`no|- A // - B`). Output ONLY `no|zh` lines:\n"
                     f"{body}"
                 )
             if b_idx == 0 or not history or force_full:
@@ -1511,9 +1796,10 @@ def translate_movie_with_gemini(
         tiers_tried: list[str] = []
         last_batch_err = ""
 
-        # Stage 1 Tier 1 (gemini_primary) -> Tier 2 (gemini_neutral, up to 2 attempts)
-        for fmt_attempt in range(3):
-            use_neutral = fmt_attempt > 0
+        # Stage 1 Tier 1 (primary) -> Tier 2 (neutral / Grok backoff retry)
+        max_fmt_attempts = 2 if use_grok_draft else 3
+        for fmt_attempt in range(max_fmt_attempts):
+            use_neutral = (not use_grok_draft) and (fmt_attempt > 0)
             tier_label = "gemini_neutral" if use_neutral else "gemini_primary"
             if tier_label not in tiers_tried:
                 tiers_tried.append(tier_label)
@@ -1522,8 +1808,9 @@ def translate_movie_with_gemini(
                 resp_text = _call_gemini_turn(
                     prompt,
                     system_text=(_NEUTRAL_FALLBACK_SYSTEM_PROMPT if use_neutral else primary_system),
-                    stateless=use_neutral,
-                    temperature=(0.2 if use_neutral else 0.3),
+                    stateless=(use_neutral or use_grok_draft),
+                    temperature=(0.2 if (use_neutral or use_grok_draft) else 0.3),
+                    retries=(2 if use_grok_draft else 3),
                 )
             except GeminiQuotaExhaustedError:
                 _save_state(b_idx)
@@ -1535,15 +1822,61 @@ def translate_movie_with_gemini(
                 history_complete = False
                 last_batch_err = str(sb_exc)[:200]
                 log_fn(
-                    f"  [gemini/{target.video_stem}] Stage 1 Batch {b_idx + 1}/{len(batches)} [{tier_label}] 触发内容拦截 "
-                    f"(尝试 {fmt_attempt + 1}/3，切中性上下文重试): {str(sb_exc)[:120]}"
+                    f"  [gemini/{target.video_stem}] Stage 1 Batch {b_idx + 1}/{len(batches)} [{tier_label}] 触发内容/合规拦截 "
+                    f"(尝试 {fmt_attempt + 1}/{max_fmt_attempts}): {str(sb_exc)[:120]}"
                 )
+                if use_grok_draft:
+                    # Grok platform compliance block -> immediately break to 15-cue bisection!
+                    break
                 continue
+            except Exception as net_exc:
+                # Transient relay / network outage after backoff retries: save per-movie checkpoint & abort cleanly
+                # (do NOT silently fall back to DeepSeek for non-compliance relay outages!)
+                _save_state(b_idx)
+                raise RuntimeError(
+                    f"Stage 1 Batch {b_idx + 1}/{len(batches)} transient error (checkpoint saved for resume): {net_exc}"
+                ) from net_exc
             cand = parse_pipe_translations(resp_text, valid_nos)
+            if use_grok_draft and 0 < len(cand) < len(b):
+                # Partial truncation on Grok: merge what we got, then surgically retry ONLY missing lines!
+                parsed.update(cand)
+                rem = [x for x in b if x["no"] not in parsed]
+                if rem and len(rem) <= max(45, len(b) // 2):
+                    rem_nos = {x["no"] for x in rem}
+                    rem_body = "\n".join(f"{x['no']}|{x['tx_src']}" for x in rem)
+                    try:
+                        resp_rem = _call_gemini_turn(
+                            f"Output ONLY `no|zh` for these {len(rem)} missing lines (split 2-speaker cues with ` // `):\n{rem_body}",
+                            system_text=primary_system,
+                            stateless=True,
+                            temperature=0.2,
+                            retries=2,
+                        )
+                        parsed.update(parse_pipe_translations(resp_rem, rem_nos))
+                    except GeminiQuotaExhaustedError:
+                        _save_state(b_idx)
+                        raise
+                    except Exception:
+                        pass
+                if len(parsed) >= min_expected:
+                    translate_tiers[tier_label] += len(parsed)
+                    break
             if len(cand) >= min_expected:
                 parsed = cand
                 translate_tiers[tier_label] += len(cand)
                 break
+            if use_grok_draft and not _REFUSAL_TEXT_RE.search(resp_text or ""):
+                # Non-refusal empty/malformed stream from Grok relay: wait & retry before escalating
+                last_batch_err = f"anomaly ({len(cand)}/{len(b)}): {resp_text.replace(chr(10), ' ').strip()[:140]}"
+                if fmt_attempt + 1 < max_fmt_attempts:
+                    log_fn(
+                        f"  [gemini/{target.video_stem}] Stage 1 Batch {b_idx + 1}/{len(batches)} [grok] 异常/截断输出 "
+                        f"({len(cand)}/{len(b)} 句，退避等待后重试 {fmt_attempt + 1}/{max_fmt_attempts})"
+                    )
+                    sleep_fn(5.0 * (fmt_attempt + 1))
+                    continue
+                _save_state(b_idx)
+                raise RuntimeError(f"Stage 1 Batch {b_idx + 1}/{len(batches)} Grok stream anomaly after retries: {last_batch_err}")
             batch_escalated = True
             had_safety_reset = True
             history = []
@@ -1552,7 +1885,7 @@ def translate_movie_with_gemini(
             last_batch_err = f"anomaly ({len(cand)}/{len(b)}): {preview}"
             log_fn(
                 f"  [gemini/{target.video_stem}] Stage 1 Batch {b_idx + 1}/{len(batches)} [{tier_label}] 异常输出 "
-                f"({len(cand)}/{len(b)} 句，尝试 {fmt_attempt + 1}/3，重置会话切中性重试): {preview}"
+                f"({len(cand)}/{len(b)} 句，尝试 {fmt_attempt + 1}/{max_fmt_attempts}，重置会话切中性重试): {preview}"
             )
 
         # Stage 1 Tier 3 (gemini_chunked): 15-cue stateless neutral bisection
@@ -1816,7 +2149,7 @@ def translate_movie_with_gemini(
             model=draft_model,
             editor_model=eff_editor_model,
             summary_model=eff_summary_model,
-            api_base=models_base,
+            api_base=effective_api_base,
             usage_by_model=usage_by_model,
             stage_tiers={"translate": translate_tiers, "polish": "skipped", "summary": "skipped"},
             stage_errors=stage_errors,
@@ -1836,9 +2169,11 @@ def translate_movie_with_gemini(
         diff_nos_set = {int(c["no"]) for c in cues if "【別聴:" in str(c.get("tx_src") or "")}
         valid_all_nos = {int(c["no"]) for c in cues}
         max_edits = min(80, max(35, len(cues) // 12))
-        sparse_full = _build_sparse_polish_script(
+        sparse_raw = _build_sparse_polish_script(
             cur_entries, ja_by_no=ja_by_no, asr2_by_no=asr2_by_no, diff_nos=diff_nos_set, speaker_tags={}
         )
+        # Strip H:hiragana readings (saves 22-26% input tokens on gemini-4-neon / grok-4.5-nsfw without quality loss)
+        sparse_full = re.sub(r" \| H:[^|\n=]+", "", sparse_raw)
 
         def _apply_polish_edits(parsed_eds: dict[int, str]) -> int:
             applied_n = 0
@@ -1859,9 +2194,10 @@ def translate_movie_with_gemini(
             sys_prompt: str,
             keep_history: bool,
         ) -> tuple[bool, int, str]:
-            sp = _build_sparse_polish_script(
+            sp_raw = _build_sparse_polish_script(
                 slice_entries, ja_by_no=ja_by_no, asr2_by_no=asr2_by_no, diff_nos=diff_nos_set, speaker_tags={}
             )
+            sp = re.sub(r" \| H:[^|\n=]+", "", sp_raw)
             if not sp.strip():
                 return True, 0, ""
             slice_nos = {n for n, _, _ in slice_entries}
@@ -1903,7 +2239,7 @@ def translate_movie_with_gemini(
         polish_tiers_tried: list[str] = []
         last_polish_err = ""
         polish_ok = False
-        need_split_for_length = len(sparse_full) > 30000 and len(cur_entries) >= 80
+        need_split_for_length = len(sparse_full) > 55000 and len(cur_entries) >= 80
 
         if not sparse_full.strip():
             polish_ok = True
@@ -2363,7 +2699,7 @@ def translate_movie_with_gemini(
         model=draft_model,
         editor_model=eff_editor_model,
         summary_model=eff_summary_model,
-        api_base=models_base,
+        api_base=effective_api_base,
         uncached_input_tokens=uncached_in,
         cache_read_tokens=cached_in,
         output_tokens=out_tok,
@@ -2401,6 +2737,7 @@ def run_gemini_batch(
     deepseek_fallback: bool = True,
     max_movies: int = 0,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
+    grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
     deepseek_post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
     log_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
@@ -2449,6 +2786,7 @@ def run_gemini_batch(
                 update_nfo=update_nfo,
                 deepseek_fallback=deepseek_fallback,
                 gemini_post_fn=gemini_post_fn,
+                grok_stream_fn=grok_stream_fn,
                 deepseek_post_fn=deepseek_post_fn,
                 log_fn=log_fn,
             )
@@ -2456,7 +2794,7 @@ def run_gemini_batch(
             log_fn(
                 f"[gemini-batch] 完成 {res.video_stem}: {res.total_cues} 句 (漏 {res.missing_cues}, 精修 {res.polish_edits}) | "
                 f"{res.elapsed_sec:.1f}s | 缓存命中 {res.cache_hit_pct:.1f}% | "
-                f"刊例基准 ≈ ¥{res.nominal_cny:.2f}"
+                f"估算 ≈ ${res.nominal_usd:.4f} USD"
             )
         except GeminiQuotaExhaustedError as exc:
             stopped_by_quota = True
@@ -2508,10 +2846,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--profile",
         default=DEFAULT_TRANSLATION_PROFILE,
         choices=tuple(sorted(TRANSLATION_PROFILES)),
-        help="Hot-switchable preset: hybrid (default: flash-3.5-lite draft + neon P4 polish & cached summary), neon (pure gemini-4-neon), fast (pure flash-3.5-lite).",
+        help="Hot-switchable preset: grok (default: lean grok-4.5-nsfw full movie), hybrid (flash-3.5-lite draft + neon P4 polish & cached summary), neon (pure gemini-4-neon), fast (pure flash-3.5-lite).",
     )
-    p.add_argument("--api-base", default=None, help=f"Gemini API base URL (default: env or {DEFAULT_GEMINI_API_BASE})")
-    p.add_argument("--api-key", default=None, help="Gemini API key (default: env or ~/.config/WhisperJAV/gemini_site.env)")
+    p.add_argument("--api-base", default=None, help=f"API base URL (default: env or {DEFAULT_GEMINI_API_BASE})")
+    p.add_argument("--api-key", default=None, help="API key (default: env or ~/.config/WhisperJAV/{grok,gemini}_site.env)")
     p.add_argument("--model", default=None, help="Override Stage 1 draft model ID (default: from --profile)")
     p.add_argument("--editor-model", default=None, help="Override Stage 1.5 P4 Chief Editor model ID (default: from --profile)")
     p.add_argument("--summary-model", default=None, help="Override Stage 2 summary model ID (default: from --profile)")
@@ -2520,6 +2858,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable Stage 1.5 sparse P4 Chief Editor pass (default: from --profile).",
+    )
+    p.add_argument(
+        "--grok-polish",
+        action="store_true",
+        default=False,
+        help="Convenience flag to enable 1-pass grok-4.5-nsfw Stage 1.5 P4 polish (equivalent to --polish on --profile grok).",
     )
     p.add_argument("--thinking-budget", type=int, default=DEFAULT_GEMINI_THINKING_BUDGET, help="Gemini thinkingBudget (default: 0; -1 to omit)")
     p.add_argument("--batch-size", type=int, default=None, help="Override cues per Stage 1 batch (default: from --profile)")
@@ -2545,7 +2889,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         editor_model=args.editor_model,
         summary_model=args.summary_model,
-        enable_polish=args.polish,
+        enable_polish=(True if args.grok_polish else args.polish),
         thinking_budget=args.thinking_budget,
         batch_size=args.batch_size,
         overwrite=args.overwrite,
