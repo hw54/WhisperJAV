@@ -18,13 +18,14 @@ NAS 影片目录 (.mp4 + .nfo)
    │  4. 批量写回 NAS 原目录：`<stem>.ja.pass1.srt` + `<stem>.dual_asr.json`
    │  5. 飞书推送 `[WhisperJAV ASR]` 心跳（不报 token/费用）
    │
-   ▼  [进程 2：whisperjav-translate-batch（纯云端/CPU，单机常驻守护）]
+   ▼  [进程 2：whisperjav-translate-batch（直连 Gemini Neon v1beta API，单机常驻守护）]
       1. 白天（及睡前 15 分钟）一次性拉取 NAS 轻量产物（.dual_asr.json / .ja.pass1.srt / .nfo）
-      2. 夜间静音期零读写 NAS，本地逐部调用 `agy`（无工具自定义 agent，无 `--json-schema` 2× 税）
-      3. 触及官方 `agy usage` 5 小时/周限额时自动退避休眠至重置时间后自动断点续翻
-      4. 白天每满 30 部（或某目录翻完 / 09:00 出静音期）批量写回 `.ja.pass1.chinese.srt` + `.agy_meta.json`
-      5. 若发现 `.dual_asr.json` 且无 `.agy_meta.json`，自动升级覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak`
-      6. 飞书推送 `[WhisperJAV 翻译]` 心跳（拉取/写回/每30部/目录完成/静音/限额暂停与恢复）
+      2. 夜间静音期零读写 NAS，本地直连 Gemini v1beta API（默认 `https://www.mnapi.com`，模型 `gemini-4-neon`，开启 `BLOCK_NONE` 与自适应缓存）
+      3. 分 Stage 解耦五级梯队：Stage 1 逐句翻译与 Stage 2 RAG 摘要各自独立走 `gemini_primary → gemini_neutral → gemini_chunked → deepseek → [STAGE-ERROR]`
+      4. 触及 API 余额/配额不足时先写回白天已完成批次，保存 `.gemini_state.json` 断点并飞书告警，冷却后自动重试
+      5. 白天每满 30 部（或某目录翻完 / 09:00 出静音期）批量写回 `.ja.pass1.chinese.srt` + `.gemini_meta.json` + `.summary.txt` 并幂等更新 `.nfo`
+      6. 若发现 `.dual_asr.json` 且无 `.gemini_meta.json`（或历史 `.agy_meta.json`），自动升级覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak`
+      7. 飞书推送 `[WhisperJAV 翻译]` 心跳（拉取/写回/每30部/目录完成/静音/配额暂停与恢复）
 ```
 
 ---
@@ -108,34 +109,39 @@ whisperjav-asr-batch `
 
 ## 4. 启动独立翻译批处理守护进程
 
-翻译守护进程为纯云端调用本地 `agy` CLI（零 GPU 占用，可与 Dual-ASR 同机并发运行）。
+翻译守护进程直接调用 Gemini v1beta API（零 GPU 占用，默认端点 `https://www.mnapi.com`，默认模型 `gemini-4-neon`）。API 凭据通过环境变量（`GEMINI_API_BASE` / `GEMINI_API_KEY`）或 `~/.config/WhisperJAV/gemini_site.env`（`GEMINI_SITE_API_BASE` / `GEMINI_SITE_API_KEY`）提供。
 
 ### 4.1 常驻守护模式（推荐，自动接力 ASR 产出）
 
+支持通过 `--profile` 一键热切换档位（默认 `hybrid` 推荐主力档）：
+
 ```bash
+# 默认推荐主力档（hybrid：flash-3.5-lite bs=120 初稿 + gemini-4-neon 稀疏 P4 精修与共享缓存摘要）
 PYTHONUNBUFFERED=1 whisperjav-translate-batch \
-  --model gemini-4-neon-low \
-  --effort low \
-  --batch-size 60 \
+  --profile hybrid \
+  --workers 12 \
+  --dual-asr-only \
   --quiet-window 23:00-09:00 \
   --writeback-batch-size 30 \
   --heartbeat-every-videos 30 \
-  --min-five-hour-pct 5 \
-  --min-weekly-pct 5 \
   --on-event-hook "python -m whisperjav.batch.feishu_hook" \
-  "/mnt/AdultArchive/AV/椎名心春" "/mnt/AdultArchive/AV/宮下玲奈" ...
+  "/mnt/AdultArchive/AV"
+
+# 热切换至纯旗舰档（neon：全流程纯 gemini-4-neon bs=60）或极速低价档（fast：全流程 flash-3.5-lite）
+whisperjav-translate-batch --profile neon --workers 12 --dual-asr-only "/mnt/AdultArchive/AV"
+whisperjav-translate-batch --profile fast --workers 20 --dual-asr-only "/mnt/AdultArchive/AV"
 ```
 
 ### 4.2 一次性单轮清库或单片测试
 
 ```bash
-# 单轮拉取、翻译、写回后自动退出
-whisperjav-translate-batch --once --model gemini-4-neon-low --batch-size 60 "/mnt/AdultArchive/AV/椎名心春"
+# 单轮拉取、翻译、写回后自动退出（默认 hybrid 档）
+whisperjav-translate-batch --once --profile hybrid "/mnt/AdultArchive/AV/椎名心春"
 
 # 单片/目录直翻（输出到临时目录，不覆盖 NAS 原字幕）
-python -m whisperjav.batch.agy_translate \
-  "/mnt/AdultArchive/AV/天神羽衣/2026/START-618/4K/4K688.com@1start00618_4Ks.ja.pass1.srt" \
-  --model gemini-4-neon-low --effort low --batch-size 60 \
+python -m whisperjav.batch.gemini_translate \
+  "/mnt/AdultArchive/AV/椎名心春/2025/GVH-712/GVH-712.dual_asr.json" \
+  --profile hybrid --write-summary \
   --out-dir /tmp/tx_preview --overwrite
 ```
 
@@ -143,26 +149,21 @@ python -m whisperjav.batch.agy_translate \
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--model` / `--effort` | `gemini-4-neon-low` / `low` | 自动对齐模型后缀与 effort；内部使用临时零工具自定义 agent（`tools: []`），裁掉 ~7,100 token/轮工具底座 |
-| `--batch-size` | `60` | 每轮翻译句数（推荐 `60` 平衡质量与缓存命中；极速省额可用 `110`） |
-| `--workers` | `12` | 并行 `agy` 翻译并发数（瓶颈在远端推理耗时而非本机算力，默认 `12`，可按需设 `10–20`；内置共享限额缓存与瞬时 429 退避，主线程统一管理断点与 NAS 批量写回） |
+| `--profile` | `hybrid` | 档位热切换：`hybrid`（`flash-3.5-lite` `bs=120` 初稿 + `gemini-4-neon` 单轮稀疏 P4 总编与 70%+ 缓存摘要）；`neon`（纯 `gemini-4-neon` `bs=60`）；`fast`（纯 `flash-3.5-lite` `bs=120`） |
+| `--api-base` / `--api-key` | 环境或 `~/.config/WhisperJAV/gemini_site.env` | 自动规范化为 `.../v1beta/models/<model>:generateContent` 并设置 `safetySettings: BLOCK_NONE` |
+| `--model` / `--editor-model` / `--summary-model` | 随 `--profile` | 可按需单独覆盖 Stage 1 / Stage 1.5 / Stage 2 模型；配合 `--polish/--no-polish` 与 `--batch-size` 灵活微调 |
+| `--thinking-budget` | `0` | Gemini `thinkingBudget`（`-1` 为不传 `thinkingConfig`）；自动探测前缀缓存并自适应滑动窗口 |
+| `--workers` | `12` | 并行 API 翻译并发数（默认 `12`，可按端点吞吐调整 `10–20`） |
 | `--dual-asr-only` / `--no-dual-asr-only` | 关闭 | 仅拉取并翻译存在 `.dual_asr.json` 的影片（全库跑 `AV/` 根目录时必开，避免误翻旧版单 ASR） |
-| `--upgrade-deepseek` / `--no-upgrade-deepseek` | 开启 | 存在 `.dual_asr.json` 且无 `.agy_meta.json` 时，自动重翻覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak` |
-| `--write-summary` / `--no-write-summary` | 开启 | 尾轮顺手生成面向 RAG 的极简纯文本 `<片名>.summary.txt`（剧情总览 + 检索要素 + 精准分场时间轴，零额外轮次） |
+| `--upgrade-deepseek` / `--no-upgrade-deepseek` | 开启 | 存在 `.dual_asr.json` 且无 `.gemini_meta.json`（及历史 `.agy_meta.json`）时，自动重翻覆盖旧 DeepSeek 字幕并保留 `.deepseek.bak` |
+| `--write-summary` / `--no-write-summary` | 开启 | 独立 Stage 2 生成面向 RAG 的纯文本 `<片名>.summary.txt`（剧情总览 + 检索要素 + 精准分场时间轴），自带五级梯队 |
 | `--update-nfo` / `--no-update-nfo` | 开启 | 白天写回 NAS 时同步幂等追加到 `<片名>.nfo` 的 `<plot>` 末尾（保留原简介，夜间静音窗内零触碰 NAS） |
+| `--deepseek-fallback` / `--no-deepseek-fallback` | 开启 | Tier 4 DeepSeek API 兜底（仅对 Gemini 被拦截的分片/摘要生效，不锁死下游 Stage） |
 | `--quiet-window` | `23:00-09:00` | 睡前 15 分钟一次性拉完待翻轻量文件，夜间 0 读写 NAS 本地续翻，09:00 自动批量写回（传 `""` 关闭） |
 | `--writeback-batch-size` | `30` | 白天每攒满 N 部（或某女优整目录翻完）批量写回 NAS 一次 |
 | `--heartbeat-every-videos` | `30` | 每翻完 N 部推送一次 `[WhisperJAV 翻译]` 飞书阶段进度 |
-| `--min-five-hour-pct` / `--min-weekly-pct` | `5` / `5` | 触及 `agy usage` 限额阈值或 429 时先写回白天已完成批次，推送暂停通知，休眠至官方重置时间 +2 分钟后自动复查并断点续翻 |
+| `--quota-recheck-sec` | `1800` | API 余额/配额耗尽（`insufficient_user_quota` / HTTP 402）时先写回白天已完成批次，推送告警，休眠指定秒数后重试 |
 | `--nas-poll-interval` | `1800` | 白天空闲时每隔 N 秒扫描一次 NAS 新写回的 ASR 产物 |
-
-### 4.4 实测档位参考（324 句完整影片 `START-618`，零工具自定义 Agent）
-
-| 档位 | 命令参数 | 耗时 | 思考 token | 名义刊例价参考 | 官方 5h 额度 | 适用场景 |
-|---|---|---:|---:|---:|---:|---|
-| **旗舰默认（推荐）** | `--model gemini-4-neon-low --batch-size 60 --effort low` | `~148s` | `~4.2k` | `~¥0.95/部` | `~0.4–0.6%/部` | 综合画质最高（盲评 `8.50` 压过旧 V1 的 `8.10` 且降费 71%） |
-| **高速省额档** | `--model gemini-4-neon-low --batch-size 110 --effort low` | `~95s` | `~2.0k` | `~¥0.63/部` | `~0.3%/部` | 大批量快速清库（降费 81%，质量接近旗舰档） |
-| **零思考省流档** | `--model gemini-4-carbon-low --batch-size 60 --effort low` | `~132s` | `0` | `~¥0.83/部` | `~0.3–0.4%/部` | 已有 Dual-ASR 兜底、追求零思考稳定耗时 |
 
 ---
 
@@ -181,4 +182,4 @@ FEISHU_RECEIVE_ID_TYPE=...   # 可省略，自动按前缀推断
 
 推送事件一览：
 - **ASR 进程（`[WhisperJAV ASR]`，无 token/费用）**：拉取开始/完成、进入夜间静音、每 N 部阶段进度、女优双 ASR 日文回写完成。
-- **翻译进程（`[WhisperJAV 翻译]`，含官方 5h/周额度与名义刊例价参考）**：NAS 批次读取完成、每 30 部阶段进度、批次写回 NAS 完成、女优中文字幕写回完成、夜间静音暂停/恢复、5h/周限额暂停与自动恢复。
+- **翻译进程（`[WhisperJAV 翻译]`，含名义刊例价参考与缓存命中率）**：NAS 批次读取完成、每 30 部阶段进度、批次写回 NAS 完成、女优中文字幕写回完成、夜间静音暂停/恢复、API 余额/配额暂停与自动恢复。

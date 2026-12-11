@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from whisperjav.batch.gemini_translate import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_GEMINI_API_BASE,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_TRANSLATION_PROFILE,
+    GEMINI_META_SUFFIX,
+    GEMINI_SAFETY_NONE,
+    GeminiQuotaExhaustedError,
+    _build_movie_context,
+    _build_timeline_skeleton,
+    _cap_inline_moan_loop,
+    discover_translation_targets,
+    estimate_nominal_api_cost,
+    estimate_usage_by_model_cost,
+    inject_summary_into_nfo,
+    normalize_gemini_models_base,
+    parse_pipe_translations,
+    resolve_gemini_api_config,
+    resolve_translation_profile,
+    run_gemini_batch,
+    split_and_format_summary,
+    translate_movie_with_gemini,
+)
+from whisperjav.batch.story_polish import clean_leaked_context_tags_in_srt
+
+
+def _gemini_ok_resp(
+    text: str,
+    *,
+    prompt_tokens: int = 1000,
+    cached_tokens: int = 0,
+    output_tokens: int = 100,
+    thoughts_tokens: int = 0,
+) -> dict:
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "cachedContentTokenCount": cached_tokens,
+            "candidatesTokenCount": output_tokens,
+            "thoughtsTokenCount": thoughts_tokens,
+        },
+    }
+
+
+def test_normalize_url_and_resolve_env_file(tmp_path: Path, monkeypatch):
+    assert normalize_gemini_models_base("https://www.mnapi.com") == "https://www.mnapi.com/v1beta/models"
+    assert normalize_gemini_models_base("https://www.mnapi.com/v1") == "https://www.mnapi.com/v1beta/models"
+    assert normalize_gemini_models_base("https://www.mnapi.com/v1beta") == "https://www.mnapi.com/v1beta/models"
+    assert normalize_gemini_models_base("https://www.mnapi.com/v1beta/models") == "https://www.mnapi.com/v1beta/models"
+
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    monkeypatch.delenv("GEMINI_SITE_API_BASE", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_SITE_API_KEY", raising=False)
+
+    envf = tmp_path / "gemini_site.env"
+    envf.write_text(
+        "GEMINI_SITE_API_BASE=https://www.mnapi.com\nGEMINI_SITE_API_KEY=sk-from-file\n",
+        encoding="utf-8",
+    )
+    base, key = resolve_gemini_api_config(env_file=envf)
+    assert base == "https://www.mnapi.com/v1beta/models"
+    assert key == "sk-from-file"
+
+    base2, key2 = resolve_gemini_api_config(api_base="https://alt.example/v1beta", api_key="sk-override", env_file=envf)
+    assert base2 == "https://alt.example/v1beta/models"
+    assert key2 == "sk-override"
+    assert DEFAULT_GEMINI_API_BASE == "https://www.mnapi.com"
+    assert DEFAULT_TRANSLATION_PROFILE == "hybrid"
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+
+    p_hyb = resolve_translation_profile("hybrid")
+    assert p_hyb["model"] == "gemini-3.5-flash-lite"
+    assert p_hyb["editor_model"] == "gemini-4-neon"
+    assert p_hyb["summary_model"] == "gemini-4-neon"
+    assert p_hyb["enable_polish"] is True and p_hyb["batch_size"] == 120
+
+    p_neon = resolve_translation_profile("neon")
+    assert p_neon["model"] == "gemini-4-neon"
+    assert p_neon["editor_model"] is None and p_neon["enable_polish"] is False and p_neon["batch_size"] == 60
+
+    p_fast = resolve_translation_profile("fast")
+    assert p_fast["model"] == "gemini-3.5-flash-lite"
+    assert p_fast["editor_model"] is None and p_fast["enable_polish"] is False and p_fast["batch_size"] == 120
+
+    p_ovr = resolve_translation_profile("hybrid", enable_polish=False, batch_size=90)
+    assert p_ovr["enable_polish"] is False and p_ovr["editor_model"] is None and p_ovr["batch_size"] == 90
+
+
+def test_parse_pipe_translations_and_speaker_turns():
+    raw = """```text
+1|早上好
+#2｜好舒服
+3|- 啊，好喝… // - 你喝太多了吧。
+4|- 要吃饭吗？
+- 发短信说过不吃了。
+999|out of range
+```"""
+    parsed = parse_pipe_translations(raw, {1, 2, 3, 4})
+    assert parsed == {
+        1: "早上好",
+        2: "好舒服",
+        3: "- 啊，好喝…\n- 你喝太多了吧。",
+        4: "- 要吃饭吗？\n- 发短信说过不吃了。",
+    }
+
+
+def test_cjk_punctuation_stray_space_cleanup_and_simplified_tag(tmp_path: Path):
+    srt = tmp_path / "sample.srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\n老板也是博多人…… 会做正宗博多菜。\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\n- 啊，好喝…\n- 你喝太多了吧。\n\n"
+        "3\n00:00:07,000 --> 00:00:09,000\n我这边先走了。【别听：那我先走了】\n",
+        encoding="utf-8",
+    )
+    clean_leaked_context_tags_in_srt(srt, wrap_long_lines=False)
+    txt = srt.read_text(encoding="utf-8")
+    assert "博多人……会做正宗博多菜。" in txt
+    assert "- 啊，好喝…\n- 你喝太多了吧。" in txt
+    assert "我这边先走了。" in txt
+    assert "别听" not in txt
+
+
+def test_estimate_nominal_api_cost():
+    c = estimate_nominal_api_cost(
+        "gemini-4-neon",
+        uncached_input_tokens=10_000,
+        cache_read_tokens=100_000,
+        output_tokens=4_000,
+        thinking_tokens=1_000,
+    )
+    # 10k * 3.00 + 100k * 0.15 + (4k + 1k) * 15.00 = 0.03 + 0.015 + 0.075 = $0.1200
+    assert c["nominal_usd"] == pytest.approx(0.12, abs=1e-4)
+    assert c["nominal_cny"] == pytest.approx(0.864, abs=1e-3)
+
+    hyb = estimate_usage_by_model_cost(
+        {
+            "gemini-3.5-flash-lite": {"uncached_input_tokens": 20_000, "cache_read_tokens": 0, "output_tokens": 4_000, "thinking_tokens": 0},
+            "gemini-4-neon": {"uncached_input_tokens": 10_000, "cache_read_tokens": 10_000, "output_tokens": 1_000, "thinking_tokens": 0},
+        }
+    )
+    # flash-lite: 0.006 + 0.010 = 0.016; neon: 0.030 + 0.0015 + 0.015 = 0.0465 -> total 0.0625
+    assert hyb["nominal_usd"] == pytest.approx(0.0625, abs=1e-4)
+    assert DEFAULT_BATCH_SIZE >= 60
+
+
+def test_discover_prefers_dual_asr_and_recognizes_legacy_and_gemini_meta(tmp_path: Path):
+    d1 = tmp_path / "MOVIE-001"
+    d1.mkdir()
+    (d1 / "MOVIE-001.ja.pass1.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nこんにちは\n", encoding="utf-8")
+    (d1 / "MOVIE-001.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
+
+    # Legacy completed movie (.agy_meta.json) -> MUST skip even with upgrade_deepseek=True
+    d2 = tmp_path / "MOVIE-002"
+    d2.mkdir()
+    (d2 / "MOVIE-002.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
+    (d2 / "MOVIE-002.ja.pass1.chinese.srt").write_text("DONE\n", encoding="utf-8")
+    (d2 / "MOVIE-002.ja.pass1.chinese.srt.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+
+    # Gemini completed movie (.gemini_meta.json) -> MUST skip even with upgrade_deepseek=True
+    d3 = tmp_path / "MOVIE-003"
+    d3.mkdir()
+    (d3 / "MOVIE-003.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
+    (d3 / "MOVIE-003.ja.pass1.chinese.srt").write_text("DONE\n", encoding="utf-8")
+    (d3 / f"MOVIE-003.ja.pass1.chinese.srt{GEMINI_META_SUFFIX}").write_text('{"status":"ok"}', encoding="utf-8")
+
+    targets = discover_translation_targets([tmp_path], upgrade_deepseek=True)
+    assert [t.video_stem for t in targets] == ["MOVIE-001"]
+    assert targets[0].source_kind == "dual_asr"
+
+
+def test_translate_movie_native_v1beta_quota_checkpoint_and_resume(tmp_path: Path):
+    dual = tmp_path / "TEST-001.dual_asr.json"
+    dual.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "items": [
+                    {"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "おはよう", "asr2": "おはよう", "cer": 0.0, "dist": 0},
+                    {"no": 2, "ts": "00:00:04,000 --> 00:00:06,000", "asr1": "気持ちいい", "asr2": "気持ちいいよ", "cer": 0.2, "dist": 2},
+                    {"no": 3, "ts": "00:01:30,000 --> 00:01:32,000", "asr1": "行くよ", "asr2": "いくよ", "cer": 0.0, "dist": 0},
+                    {"no": 4, "ts": "00:01:34,000 --> 00:01:36,000", "asr1": "やめて", "asr2": "やめて", "cer": 0.0, "dist": 0},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([dual])[0]
+    calls: list[tuple[str, dict]] = []
+
+    def post_fail_batch2(url, payload, *, api_key, timeout=180.0):
+        calls.append((url, payload))
+        assert url == "https://www.mnapi.com/v1beta/models/gemini-4-neon:generateContent"
+        assert api_key == "sk-test"
+        assert payload["safetySettings"] == GEMINI_SAFETY_NONE
+        assert payload["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+        if len(calls) == 1:
+            return _gemini_ok_resp("1|早上好\n2|好舒服…… 【別聴: 気持ちいいよ】\n", prompt_tokens=1200, output_tokens=60)
+        return {"error": {"message": "用户额度不足, 剩余额度: $-0.095304", "code": "insufficient_user_quota"}}
+
+    with pytest.raises(GeminiQuotaExhaustedError):
+        translate_movie_with_gemini(
+            tgt,
+            profile="neon",
+            api_base="https://www.mnapi.com",
+            api_key="sk-test",
+            batch_size=2,
+            gemini_post_fn=post_fail_batch2,
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+
+    state_file = tgt.output_zh_srt.with_suffix(".gemini_state.json")
+    assert state_file.is_file()
+    st = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st["next_batch_idx"] == 1
+    assert len(st["history"]) == 2
+
+    resume_calls: list[dict] = []
+
+    def post_resume(url, payload, *, api_key, timeout=180.0):
+        resume_calls.append(payload)
+        # Multi-turn history from Batch 1 MUST be carried into Batch 2
+        assert len(payload["contents"]) == 3
+        return _gemini_ok_resp(
+            "3|- 要去了 // - 不要\n4|别停\n",
+            prompt_tokens=1400,
+            cached_tokens=1000,
+            output_tokens=80,
+        )
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        batch_size=2,
+        gemini_post_fn=post_resume,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert len(resume_calls) == 1
+    assert res.status == "ok"
+    assert res.missing_cues == 0
+    assert res.cache_read_tokens == 1000
+    assert not state_file.exists()
+    assert tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}{GEMINI_META_SUFFIX}").is_file()
+
+    srt_text = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "早上好" in srt_text
+    assert "好舒服……" in srt_text
+    assert "【別聴" not in srt_text
+    assert "- 要去了\n- 不要" in srt_text
+    assert "别停" in srt_text
+
+
+def test_run_gemini_batch_stops_cleanly_on_quota_exhausted(tmp_path: Path):
+    for stem in ("A-001", "A-002"):
+        (tmp_path / f"{stem}.ja.pass1.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\nこんにちは\n", encoding="utf-8"
+        )
+    seen = {"n": 0}
+
+    def fake_post(url, payload, *, api_key, timeout=180.0):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return _gemini_ok_resp("1|你好\n")
+        return {"error": {"message": "insufficient_user_quota", "code": "insufficient_user_quota"}}
+
+    summary = run_gemini_batch(
+        [tmp_path],
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        gemini_post_fn=fake_post,
+        log_fn=lambda _: None,
+    )
+    assert summary["completed"] == 1
+    assert summary["stopped_by_quota"] is True
+    assert "insufficient_user_quota" in summary["quota_stop_reason"]
+    assert (tmp_path / "A-001.ja.pass1.chinese.srt").is_file()
+    assert not (tmp_path / "A-002.ja.pass1.chinese.srt").exists()
+
+
+def test_split_and_format_summary_and_nfo_injection_idempotent(tmp_path: Path):
+    cues = [
+        {"no": i, "ts": f"00:{i // 2:02d}:00,000 --> 00:{i // 2:02d}:20,000", "asr1": f"台词{i}"}
+        for i in range(1, 81)
+    ]
+    zh_map = {i: f"中文台词{i}" for i in range(1, 81)}
+    skeleton = _build_timeline_skeleton(cues, zh_map)
+    assert "#1-" in skeleton and "#80" in skeleton and "中文台词1" in skeleton
+
+    resp = (
+        "79|快要结束\n80|结束啦\n"
+        "===SUMMARY===\n"
+        "OVERVIEW|一部双女主校园反差喜剧。\n"
+        "THEME|双女主校园后宫 / 教师×女学生\n"
+        "CAST|无\n"
+        "HIGHLIGHT|双女主性格强烈反差。\n"
+        "1-40|【教室开场·校服】两位女学生轮流向老师撒娇试探。\n"
+        "41-80|【放学互动·保健室】双女主联合攻势让老师彻底沦陷。\n"
+    )
+    trans_part, formatted = split_and_format_summary(resp, cues)
+    assert "79|快要结束" in trans_part and "===SUMMARY===" not in trans_part
+    assert "【剧情总览】" in formatted and "【检索要素】" in formatted and "角色亮点" not in formatted
+    assert "00:00:00–00:20:20  【教室开场·校服】" in formatted
+
+    nfo = tmp_path / "TEST-001.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>TEST</title><plot>原剧情简介</plot></movie>\n",
+        encoding="utf-8",
+    )
+    assert inject_summary_into_nfo(nfo, formatted) is True
+    assert inject_summary_into_nfo(nfo, "【剧情总览】\n更新后总览") is True
+    twice = nfo.read_text(encoding="utf-8")
+    assert "原剧情简介" in twice and "更新后总览" in twice and "一部双女主校园反差喜剧" not in twice
+
+
+def test_safety_block_and_nfo_hygiene_and_moan_loop_cap(tmp_path: Path):
+    assert "何回出しちゃったの?" in _cap_inline_moan_loop("あ、" * 30 + "何回出しちゃったの?")
+    assert len(_cap_inline_moan_loop("あ、" * 30 + "何回出しちゃったの?")) < 30
+
+    ja = tmp_path / "SONE-485-4k.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nまた明日ね\n",
+        encoding="utf-8",
+    )
+    nfo = tmp_path / "SONE-485-4k.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>汚れを知らない笑顔少女をメチャクチャ痴●</title>"
+        "<actor><name>三田真鈴</name></actor>"
+        "<plot>穿着制服的少女…我犯了猥亵罪</plot></movie>\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+    ctx = _build_movie_context(tgt, minimal=False)
+    assert "三田真鈴" in ctx and "猥亵罪" not in ctx and "笑顔少女" not in ctx
+
+    n = {"i": 0}
+
+    def fake_post(url, payload, *, api_key, timeout=180.0):
+        n["i"] += 1
+        if n["i"] == 1:
+            return {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+        # Attempt 2 MUST switch to neutral system prompt & stateless single turn
+        assert len(payload["contents"]) == 1
+        assert "neutral Japanese-to-Simplified-Chinese" in payload["systemInstruction"]["parts"][0]["text"]
+        return _gemini_ok_resp("1|早上好\n2|明天见\n")
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        batch_size=10,
+        gemini_post_fn=fake_post,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok" and n["i"] == 2
+    assert res.stage_tiers["translate"]["gemini_neutral"] == 2
+    assert "明天见" in tgt.output_zh_srt.read_text(encoding="utf-8")
+
+
+def test_deepseek_in_batch_rescue_propagates_to_next_batch_and_gemini_summary(tmp_path: Path, monkeypatch):
+    """Stage 1 shard rescued by DeepSeek flows into Batch 2 context AND Stage 2 gemini_primary summary."""
+    ja = tmp_path / "PROP-001.ja.pass1.srt"
+    ja.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nすごく熱い\n\n"
+        "3\n00:00:10,000 --> 00:00:12,000\n次はどうする\n\n"
+        "4\n00:00:15,000 --> 00:00:18,000\nまた明日ね\n",
+        encoding="utf-8",
+    )
+    nfo = tmp_path / "PROP-001.nfo"
+    nfo.write_text(
+        "<?xml version='1.0' encoding='utf-8'?>\n"
+        "<movie><title>PROP</title><actor><name>テスト女優</name></actor><plot>原始简介</plot></movie>\n",
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([ja])[0]
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-fake")
+
+    def fake_gemini_post(url, payload, *, api_key, timeout=180.0):
+        prompt = payload["contents"][-1]["parts"][0]["text"]
+        if "COMPLETE TRANSLATED DIALOGUE" in prompt:
+            assert "1|第一句中文" in prompt and "2|第二句中文" in prompt
+            assert "3|第三句中文" in prompt and "4|第四句中文" in prompt
+            return _gemini_ok_resp(
+                "===SUMMARY===\n"
+                "OVERVIEW|由 Gemini 基于完整融合译文生成的剧情总览。\n"
+                "THEME|测试题材\n"
+                "1-2|【开场】第一二句互动。\n"
+                "3-4|【结尾】第三四句收尾。\n"
+            )
+        if "BATCH 1/2" in prompt or "(1..2)" in prompt:
+            return {"promptFeedback": {"blockReason": "SAFETY"}}
+        # Batch 2 MUST receive DeepSeek's Batch 1 translations in PRECEDING CONTEXT
+        assert "おはよう => 第一句中文" in prompt
+        assert "すごく熱い => 第二句中文" in prompt
+        assert "===SUMMARY===" not in prompt
+        return _gemini_ok_resp("3|第三句中文\n4|第四句中文\n")
+
+    ds_payloads: list[dict] = []
+
+    def fake_ds_post(payload, *, api_key, timeout=120.0):
+        ds_payloads.append(payload)
+        return {"choices": [{"message": {"content": "1|第一句中文\n2|第二句中文\n"}}]}
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        batch_size=2,
+        write_summary=True,
+        update_nfo=True,
+        deepseek_fallback=True,
+        gemini_post_fn=fake_gemini_post,
+        deepseek_post_fn=fake_ds_post,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok" and res.missing_cues == 0
+    assert res.deepseek_fallback_cues == 2
+    assert len(ds_payloads) == 1  # Stage 2 handled by gemini_primary!
+    assert res.stage_tiers["summary"] == "gemini_primary"
+    assert res.stage_errors == []
+    assert "由 Gemini 基于完整融合译文生成的剧情总览" in Path(res.summary_path).read_text(encoding="utf-8")
+    assert "由 Gemini 基于完整融合译文生成的剧情总览" in nfo.read_text(encoding="utf-8")
+
+
+def test_summary_stage_five_tier_ladder_chunked_and_stage_error(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-fake")
+
+    def _make_target(stem: str):
+        ja = tmp_path / f"{stem}.ja.pass1.srt"
+        ja.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\nおはよう\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\n元気\n\n"
+            "3\n00:00:10,000 --> 00:00:12,000\n次行こう\n\n"
+            "4\n00:00:15,000 --> 00:00:18,000\nおやすみ\n",
+            encoding="utf-8",
+        )
+        return discover_translation_targets([ja])[0]
+
+    # Case A: Stage 2 Tier 1 refused -> Tier 2 blocked -> Tier 3 gemini_chunked OK (0 DeepSeek calls)
+    tgt_a = _make_target("SUM-CHUNKED")
+    ds_calls: list[dict] = []
+
+    def post_chunked_ok(url, payload, *, api_key, timeout=180.0):
+        prompt = payload["contents"][-1]["parts"][0]["text"]
+        if "BATCH 1/1" in prompt:
+            return _gemini_ok_resp("1|早安\n2|精神吗\n3|去下一个地方\n4|晚安\n")
+        if "All subtitle lines for this movie are now translated above" in prompt:
+            return _gemini_ok_resp("I cannot summarize sexually explicit content.")
+        if "COMPLETE TRANSLATED DIALOGUE" in prompt:
+            return {"promptFeedback": {"blockReason": "SAFETY"}}
+        if "Summarize the plot progression" in prompt:
+            return _gemini_ok_resp("人物友好寒暄并过渡到下一场景。")
+        if "CHRONOLOGICAL SCENE NOTES" in prompt:
+            return _gemini_ok_resp("OVERVIEW|分段切粒汇总生成的总览。\n1-2|【开场】早安。\n3-4|【结尾】晚安。\n")
+        raise AssertionError(f"Unexpected prompt: {prompt[:120]}")
+
+    res_a = translate_movie_with_gemini(
+        tgt_a,
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        batch_size=10,
+        write_summary=True,
+        gemini_post_fn=post_chunked_ok,
+        deepseek_post_fn=lambda p, **kw: ds_calls.append(p) or {},
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res_a.status == "ok" and res_a.stage_tiers["summary"] == "gemini_chunked"
+    assert len(ds_calls) == 0 and res_a.stage_errors == []
+
+    # Case B: ALL 4 tiers fail on Stage 2 -> explicit [STAGE-ERROR] log, SRT preserved
+    tgt_b = _make_target("SUM-ERR")
+    logs_b: list[str] = []
+
+    def post_summary_blocked(url, payload, *, api_key, timeout=180.0):
+        prompt = payload["contents"][-1]["parts"][0]["text"]
+        if "BATCH 1/1" in prompt:
+            return _gemini_ok_resp("1|早安\n2|精神吗\n3|去下一个地方\n4|晚安\n")
+        return {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+
+    res_b = translate_movie_with_gemini(
+        tgt_b,
+        profile="neon",
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        batch_size=10,
+        write_summary=True,
+        gemini_post_fn=post_summary_blocked,
+        deepseek_post_fn=lambda p, **kw: (_ for _ in ()).throw(RuntimeError("DeepSeek 400 content_filter")),
+        sleep_fn=lambda _: None,
+        log_fn=logs_b.append,
+    )
+    assert res_b.status == "ok" and tgt_b.output_zh_srt.is_file()
+    assert res_b.stage_tiers["summary"] == "error"
+    assert res_b.stage_errors[0]["tiers_tried"] == ["gemini_primary", "gemini_neutral", "gemini_chunked", "deepseek"]
+    assert any("[STAGE-ERROR]" in ln and "stage=summary" in ln for ln in logs_b)
+
+
+def test_hybrid_profile_runs_flash_lite_draft_neon_p4_and_cached_summary(tmp_path: Path):
+    dual = tmp_path / "HYB-001.dual_asr.json"
+    dual.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "items": [
+                    {"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "もうこんな30点取って…すみません", "asr2": "もう30点取ってすみません", "cer": 0.2, "dist": 2},
+                    {"no": 2, "ts": "00:00:05,000 --> 00:00:07,000", "asr1": "先っぽから出てるよ", "asr2": "先っぽから出てるよ", "cer": 0.0, "dist": 0},
+                    {"no": 3, "ts": "00:00:10,000 --> 00:00:12,000", "asr1": "また明日ね", "asr2": "また明日ね", "cer": 0.0, "dist": 0},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([dual])[0]
+    seen_urls: list[str] = []
+
+    def fake_post(url, payload, *, api_key, timeout=180.0):
+        seen_urls.append(url)
+        prompt = payload["contents"][-1]["parts"][0]["text"]
+        if url.endswith("/gemini-3.5-flash-lite:generateContent"):
+            return _gemini_ok_resp("1|居然考30分……对不起。\n2|前端流出来了哦。\n3|明天见。\n", prompt_tokens=600, output_tokens=80)
+        if url.endswith("/gemini-4-neon:generateContent"):
+            if "SUBTITLE DRAFT" in prompt:
+                # Stage 1.5 P4 Chief Editor surgical fixes
+                return _gemini_ok_resp("1|- 居然考30分…… // - 对不起。\n2|龟头流出来了哦。\n", prompt_tokens=900, output_tokens=50)
+            if "Assuming your surgical fixes above" in prompt:
+                # Stage 2 MUST reuse Stage 1.5's warm p4_history (3 messages in contents!)
+                assert len(payload["contents"]) == 3
+                return _gemini_ok_resp(
+                    "===SUMMARY===\nOVERVIEW|共享缓存摘要。\n1-3|【开场】师生互动。\n",
+                    prompt_tokens=1050,
+                    cached_tokens=800,
+                    output_tokens=60,
+                )
+        raise AssertionError(f"Unexpected call: {url} | {prompt[:80]}")
+
+    res = translate_movie_with_gemini(
+        tgt,
+        api_base="https://www.mnapi.com",
+        api_key="sk-test",
+        write_summary=True,
+        gemini_post_fn=fake_post,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert res.profile == "hybrid"
+    assert res.model == "gemini-3.5-flash-lite"
+    assert res.editor_model == "gemini-4-neon"
+    assert res.summary_model == "gemini-4-neon"
+    assert res.polish_edits == 2
+    assert res.stage_tiers["polish"] == "gemini_primary"
+    assert res.stage_tiers["summary"] == "gemini_primary"
+    assert "gemini-3.5-flash-lite" in res.usage_by_model
+    assert "gemini-4-neon" in res.usage_by_model
+    assert res.usage_by_model["gemini-4-neon"]["cache_read_tokens"] == 800
+    srt_txt = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "- 居然考30分……\n- 对不起。" in srt_txt
+    assert "龟头流出来了哦。" in srt_txt
+    assert "共享缓存摘要" in Path(res.summary_path).read_text(encoding="utf-8")

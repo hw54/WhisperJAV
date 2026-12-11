@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -16,24 +15,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .agy_translate import (
-    DEFAULT_AGY_BIN,
-    DEFAULT_AGY_EFFORT,
-    DEFAULT_AGY_MODEL,
-    DEFAULT_BATCH_SIZE,
-    DEFAULT_MIN_FIVE_HOUR_PCT,
-    DEFAULT_MIN_WEEKLY_PCT,
-    AgyQuota,
-    AgyQuotaExhaustedError,
+from .dual_asr import DEFAULT_DUAL_ASR_NAS_SUFFIX
+from .gemini_translate import (
+    DEFAULT_GEMINI_THINKING_BUDGET,
+    DEFAULT_TRANSLATION_PROFILE,
+    GEMINI_META_SUFFIX,
+    TRANSLATION_PROFILES,
+    GeminiQuotaExhaustedError,
     MovieTranslationResult,
     TranslationTarget,
-    align_model_effort,
-    fetch_agy_quota,
+    has_completed_tx_meta,
     inject_summary_into_nfo,
-    parse_agy_reset_time,
-    translate_movie_with_agy,
+    resolve_gemini_api_config,
+    resolve_translation_profile,
+    translate_movie_with_gemini,
 )
-from .dual_asr import DEFAULT_DUAL_ASR_NAS_SUFFIX
 from .nfo import find_nfo_for_video
 from .staging import QuietWindow, _atomic_copy_file
 
@@ -42,9 +38,7 @@ DEFAULT_TX_WORKERS = 12
 DEFAULT_TX_HEARTBEAT_EVERY = 30
 DEFAULT_TX_WRITEBACK_BATCH = 30
 DEFAULT_TX_POLL_INTERVAL_SEC = 1800.0  # 30 min daytime NAS poll when idle
-DEFAULT_QUOTA_RESUME_MARGIN_SEC = 120.0
-DEFAULT_QUOTA_RECHECK_SEC = 300.0
-DEFAULT_QUOTA_CACHE_TTL_SEC = 45.0
+DEFAULT_QUOTA_RECHECK_SEC = 1800.0  # 30 min backoff when API balance/quota is exhausted
 DEFAULT_PRE_QUIET_PULL_MINUTES = 15
 
 
@@ -196,18 +190,17 @@ class TxManifest:
 
 
 class StagedTranslationDaemon:
-    """Decoupled NAS-aware translation batch daemon.
+    """Decoupled NAS-aware translation batch daemon backed by direct Gemini Neon v1beta API.
 
     Features:
     - Pulls lightweight Dual-ASR (.dual_asr.json / .ja.pass1.srt + .nfo) batches from NAS into local staging.
-    - Auto-upgrades existing DeepSeek subtitles when `.dual_asr.json` exists and `.agy_meta.json` is absent
-      (creating `.deepseek.bak` on writeback).
+    - Auto-upgrades existing DeepSeek subtitles when `.dual_asr.json` exists without a `.gemini_meta.json`
+      (or legacy `.agy_meta.json`) marker, backing up old subtitles as `.deepseek.bak`.
     - Strict quiet-window isolation: sweeps NAS before sleep, ZERO NAS reads/writes during quiet window,
       translates locally overnight, and batch-flushes completed subtitles back to NAS upon waking.
-    - 5-hour & weekly quota auto-backoff: sleeps until official `agy usage` reset timestamp and auto-resumes
-      from exact mid-movie `.agy_state.json` checkpoints.
+    - API balance/quota pause & auto-resume from exact mid-movie `.gemini_state.json` checkpoints.
     - Feishu notifications via existing hook protocol: batch pull, batch writeback, 30-movie milestone,
-      actress completion, quiet pause/resume, and 5-hour quota pause/resume.
+      actress completion, quiet pause/resume, and quota pause/resume.
     """
 
     def __init__(
@@ -216,63 +209,71 @@ class StagedTranslationDaemon:
         *,
         staging_dir: Path | None = None,
         quiet_window: QuietWindow | None = None,
-        agy_bin: str = DEFAULT_AGY_BIN,
-        model: str = DEFAULT_AGY_MODEL,
-        effort: str = DEFAULT_AGY_EFFORT,
-        batch_size: int = DEFAULT_BATCH_SIZE,
+        profile: str = DEFAULT_TRANSLATION_PROFILE,
+        api_base: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        editor_model: str | None = None,
+        summary_model: str | None = None,
+        enable_polish: bool | None = None,
+        thinking_budget: int = DEFAULT_GEMINI_THINKING_BUDGET,
+        batch_size: int | None = None,
         upgrade_deepseek: bool = True,
         overwrite: bool = False,
         dual_asr_only: bool = False,
         workers: int = DEFAULT_TX_WORKERS,
         write_summary: bool = True,
         update_nfo: bool = True,
-        min_five_hour_pct: int = DEFAULT_MIN_FIVE_HOUR_PCT,
-        min_weekly_pct: int = DEFAULT_MIN_WEEKLY_PCT,
+        deepseek_fallback: bool = True,
         writeback_batch_size: int = DEFAULT_TX_WRITEBACK_BATCH,
         heartbeat_every_videos: int = DEFAULT_TX_HEARTBEAT_EVERY,
         nas_poll_interval: float = DEFAULT_TX_POLL_INTERVAL_SEC,
-        quota_resume_margin_sec: float = DEFAULT_QUOTA_RESUME_MARGIN_SEC,
         quota_recheck_sec: float = DEFAULT_QUOTA_RECHECK_SEC,
         pre_quiet_pull_minutes: int = DEFAULT_PRE_QUIET_PULL_MINUTES,
         once: bool = False,
         on_event_hook: str | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
-        quota_fn: Callable[[], AgyQuota | None] | None = None,
-        translate_fn: Callable[..., MovieTranslationResult] = translate_movie_with_agy,
+        translate_fn: Callable[..., MovieTranslationResult] = translate_movie_with_gemini,
         now_fn: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         log_fn: Callable[[str], None] = print,
     ) -> None:
+        prof = resolve_translation_profile(
+            profile,
+            model=model,
+            editor_model=editor_model,
+            summary_model=summary_model,
+            enable_polish=enable_polish,
+            batch_size=batch_size,
+        )
         self.roots = [Path(r).expanduser().resolve() for r in roots]
         self.staging_dir = Path(staging_dir or default_tx_staging_dir()).expanduser().resolve()
         self.manifest_path = self.staging_dir / "tx_manifest.json"
         self.quiet_window = quiet_window
-        self.agy_bin = agy_bin
-        self.effort = effort
-        self.model = align_model_effort(model, effort)
-        self.batch_size = max(1, int(batch_size))
+        self.profile = str(prof["profile"])
+        self.api_base = api_base
+        self.api_key = api_key
+        self.model = str(prof["model"])
+        self.editor_model: str | None = prof["editor_model"]
+        self.summary_model = str(prof["summary_model"])
+        self.enable_polish = bool(prof["enable_polish"])
+        self.thinking_budget = int(thinking_budget)
+        self.batch_size = max(1, int(prof["batch_size"]))
         self.upgrade_deepseek = bool(upgrade_deepseek)
         self.overwrite = bool(overwrite)
         self.dual_asr_only = bool(dual_asr_only)
         self.workers = max(1, int(workers))
         self.write_summary = bool(write_summary)
         self.update_nfo = bool(update_nfo)
-        self.min_five_hour_pct = int(min_five_hour_pct)
-        self.min_weekly_pct = int(min_weekly_pct)
+        self.deepseek_fallback = bool(deepseek_fallback)
         self.writeback_batch_size = max(1, int(writeback_batch_size))
         self.heartbeat_every_videos = max(0, int(heartbeat_every_videos))
         self.nas_poll_interval = max(1.0, float(nas_poll_interval))
-        self.quota_resume_margin_sec = max(0.0, float(quota_resume_margin_sec))
         self.quota_recheck_sec = max(5.0, float(quota_recheck_sec))
         self.pre_quiet_pull_minutes = max(0, int(pre_quiet_pull_minutes))
         self.once = bool(once)
         self.on_event_hook = on_event_hook
         self.on_event = on_event
-        self._raw_quota_fn = quota_fn or (lambda: fetch_agy_quota(self.agy_bin))
-        self._quota_lock = threading.Lock()
-        self._quota_cache_ts = 0.0
-        self._quota_cache_val: AgyQuota | None = None
-        self.quota_fn = self._cached_quota_fn if quota_fn is None else quota_fn
         self.translate_fn = translate_fn
         self.now_fn = now_fn or (lambda: datetime.now().astimezone())
         self.sleep_fn = sleep_fn
@@ -280,18 +281,6 @@ class StagedTranslationDaemon:
 
         self._in_quiet_state = False
         self._did_pre_quiet_pull_date: str | None = None
-        self._last_quota: AgyQuota | None = None
-
-    def _cached_quota_fn(self) -> AgyQuota | None:
-        now_m = time.monotonic()
-        with self._quota_lock:
-            if self._quota_cache_val is not None and (now_m - self._quota_cache_ts) < DEFAULT_QUOTA_CACHE_TTL_SEC:
-                return self._quota_cache_val
-            q = self._raw_quota_fn()
-            if q is not None:
-                self._quota_cache_val = q
-                self._quota_cache_ts = time.monotonic()
-            return q
 
     def _now(self) -> datetime:
         dt = self.now_fn()
@@ -321,25 +310,12 @@ class StagedTranslationDaemon:
         secs_until = (start_today - now).total_seconds()
         return 0.0 < secs_until <= self.pre_quiet_pull_minutes * 60.0
 
-    def _quota_summary(self, quota: AgyQuota | None = None) -> dict[str, Any]:
-        q = quota or self._last_quota
-        if q is None:
-            return {}
-        fh, fh_r, wk, wk_r = q.bucket_for_model(self.model)
-        return {
-            "five_hour_pct": fh,
-            "five_hour_reset": fh_r,
-            "weekly_pct": wk,
-            "weekly_reset": wk_r,
-        }
-
     def _build_payload(
         self,
         event: str,
         manifest: TxManifest,
         *,
         detail: Mapping[str, Any] | None = None,
-        quota: AgyQuota | None = None,
     ) -> dict[str, Any]:
         items = list(manifest.items.values())
         staged = sum(1 for it in items if it.status == "staged")
@@ -362,7 +338,6 @@ class StagedTranslationDaemon:
             "event": event,
             "timestamp": self._now().strftime("%Y-%m-%d %H:%M:%S"),
             "model": self.model,
-            "effort": self.effort,
             "batch_size": self.batch_size,
             "tx_progress": {
                 "staged": staged,
@@ -383,7 +358,7 @@ class StagedTranslationDaemon:
                 "nominal_usd": tot_nom_usd,
                 "nominal_cny": tot_nom_cny,
             },
-            "quota": self._quota_summary(quota),
+            "quota": {},
             "detail": dict(detail or {}),
         }
 
@@ -393,9 +368,8 @@ class StagedTranslationDaemon:
         manifest: TxManifest,
         *,
         detail: Mapping[str, Any] | None = None,
-        quota: AgyQuota | None = None,
     ) -> bool:
-        payload = self._build_payload(event, manifest, detail=detail, quota=quota)
+        payload = self._build_payload(event, manifest, detail=detail)
         ok = True
         if self.on_event is not None:
             try:
@@ -465,10 +439,11 @@ class StagedTranslationDaemon:
                     continue
 
                 nas_zh = parent / f"{stem}.ja.pass1.chinese.srt"
-                nas_meta = parent / f"{stem}.ja.pass1.chinese.srt.agy_meta.json"
+                nas_meta = parent / f"{stem}.ja.pass1.chinese.srt{GEMINI_META_SUFFIX}"
+                already_has_meta = has_completed_tx_meta(nas_zh)
                 is_upgrade = False
                 if nas_zh.is_file() and not self.overwrite:
-                    can_upgrade = self.upgrade_deepseek and dual_p is not None and not nas_meta.is_file()
+                    can_upgrade = self.upgrade_deepseek and dual_p is not None and not already_has_meta
                     if not can_upgrade:
                         continue
                     is_upgrade = True
@@ -480,7 +455,7 @@ class StagedTranslationDaemon:
                         continue
                     if existing.status == "written_back":
                         # Re-stage ONLY if previously done via single_asr and Dual-ASR just arrived
-                        if not (existing.source_kind == "single_asr" and dual_p is not None and not nas_meta.is_file()):
+                        if not (existing.source_kind == "single_asr" and dual_p is not None and not already_has_meta):
                             continue
                         is_upgrade = nas_zh.is_file()
 
@@ -516,7 +491,7 @@ class StagedTranslationDaemon:
 
                 actress_name = _resolve_actress_name(root, parent)
                 local_zh = local_dir / f"{stem}.ja.pass1.chinese.srt"
-                local_meta = local_dir / f"{stem}.ja.pass1.chinese.srt.agy_meta.json"
+                local_meta = local_dir / f"{stem}.ja.pass1.chinese.srt{GEMINI_META_SUFFIX}"
                 nas_summary = parent / f"{stem}.summary.txt"
                 local_summary = local_dir / f"{stem}.summary.txt"
                 manifest.items[item_id] = StagedTxItem(
@@ -591,7 +566,7 @@ class StagedTranslationDaemon:
                 manifest.save(self.manifest_path)
                 continue
             try:
-                if nas_zh.is_file() and (it.is_deepseek_upgrade or not nas_meta.is_file()):
+                if nas_zh.is_file() and (it.is_deepseek_upgrade or not has_completed_tx_meta(nas_zh)):
                     bak = nas_zh.with_name(f"{nas_zh.name}.deepseek.bak")
                     if not bak.exists():
                         _atomic_copy_file(nas_zh, bak)
@@ -747,96 +722,42 @@ class StagedTranslationDaemon:
             self.flush_writebacks_to_nas(manifest, reason="post_quiet_flush")
             self.pull_batch_from_nas(manifest, reason="post_quiet_pull")
 
-    def _sleep_until_quota_reset(
+    def _sleep_on_quota_exhausted(
         self,
         manifest: TxManifest,
-        exc: AgyQuotaExhaustedError,
+        exc: GeminiQuotaExhaustedError,
     ) -> None:
-        # Flush any already-finished daytime translations to NAS before going to sleep
+        """Flush daytime completed translations, alert via Feishu, and sleep until next retry."""
         if not self._is_quiet():
             self.flush_writebacks_to_nas(manifest, reason="pre_quota_sleep")
 
-        quota = exc.quota or self._raw_quota_fn()
-        self._last_quota = quota
         now = self._now()
-        reset_str = ""
-        is_weekly = False
-        is_real_exhausted = True
-        if quota is not None:
-            is_real_exhausted = (
-                quota.check_limits(
-                    self.model,
-                    min_five_hour_pct=self.min_five_hour_pct,
-                    min_weekly_pct=self.min_weekly_pct,
-                )
-                is not None
-            )
-            fh, fh_r, wk, wk_r = quota.bucket_for_model(self.model)
-            if wk is not None and wk <= self.min_weekly_pct:
-                reset_str = wk_r
-                is_weekly = True
-            else:
-                reset_str = fh_r
-
-        if not is_real_exhausted:
-            # Transient burst RPM/429 while official quota still has headroom -> brief cooldown instead of 5h sleep
-            wait_sec = min(180.0, max(30.0, self.quota_recheck_sec / 2.0))
-            wake_dt = now + timedelta(seconds=wait_sec)
-        else:
-            reset_dt = parse_agy_reset_time(reset_str, now=now)
-            if reset_dt is not None and reset_dt > now:
-                wake_dt = reset_dt + timedelta(seconds=self.quota_resume_margin_sec)
-                wait_sec = max(self.quota_recheck_sec, (wake_dt - now).total_seconds())
-            else:
-                # Fallback if reset timestamp couldn't be parsed: check periodically (30m)
-                wait_sec = max(self.quota_recheck_sec, 1800.0)
-                wake_dt = now + timedelta(seconds=wait_sec)
-
+        wait_sec = self.quota_recheck_sec
+        wake_dt = now + timedelta(seconds=wait_sec)
         resume_at = wake_dt.strftime("%Y-%m-%d %H:%M")
         self.log(
-            f"[Tx-Quota] ⛔ {exc} | 预计休眠至 {resume_at}（约 {wait_sec / 60:.0f} 分钟后自动检查恢复）"
+            f"[Tx-Quota] ⛔ API 余额/配额不足：{exc} | 预计 {resume_at}（约 {wait_sec / 60:.0f} 分钟后）自动重试"
         )
         self._emit_event(
             "tx_quota_pause",
             manifest,
             detail={
                 "reason": str(exc),
-                "is_weekly": is_weekly,
-                "reset_raw": reset_str,
+                "is_weekly": False,
                 "resume_at": resume_at,
                 "wait_minutes": round(wait_sec / 60.0, 1),
             },
-            quota=quota,
         )
-
-        # Sleep in interruptible chunks until wake_dt, handling quiet-window transitions cleanly
         while True:
             now_loop = self._now()
             self._handle_quiet_transitions(manifest)
             rem = (wake_dt - now_loop).total_seconds()
             if rem <= 0:
                 break
-            self.sleep_fn(min(rem, self.quota_recheck_sec))
+            self.sleep_fn(min(rem, 300.0))
 
-        # Verify official quota has actually recovered before resuming
-        while True:
-            self._handle_quiet_transitions(manifest)
-            q_now = self.quota_fn()
-            self._last_quota = q_now
-            if q_now is None:
-                break
-            limit_msg = q_now.check_limits(
-                self.model,
-                min_five_hour_pct=self.min_five_hour_pct,
-                min_weekly_pct=self.min_weekly_pct,
-            )
-            if not limit_msg:
-                break
-            self.log(f"[Tx-Quota] 重置尚未生效（{limit_msg}），{self.quota_recheck_sec:.0f}s 后复查…")
-            self.sleep_fn(self.quota_recheck_sec)
-
-        self.log("[Tx-Quota] ▶️ 限额已恢复，自动继续翻译任务")
-        self._emit_event("tx_quota_resume", manifest, quota=self._last_quota)
+        self.log("[Tx-Quota] ▶️ 冷却结束，尝试恢复翻译任务")
+        self._emit_event("tx_quota_resume", manifest)
 
     def _next_staged_items(
         self,
@@ -877,15 +798,18 @@ class StagedTranslationDaemon:
         )
         return self.translate_fn(
             tgt,
-            agy_bin=self.agy_bin,
+            profile=self.profile,
+            api_base=self.api_base,
+            api_key=self.api_key,
             model=self.model,
-            effort=self.effort,
+            editor_model=self.editor_model,
+            summary_model=self.summary_model,
+            enable_polish=self.enable_polish,
+            thinking_budget=self.thinking_budget,
             batch_size=self.batch_size,
             write_summary=self.write_summary,
             update_nfo=False,
-            min_five_hour_pct=self.min_five_hour_pct,
-            min_weekly_pct=self.min_weekly_pct,
-            quota_fn=self.quota_fn,
+            deepseek_fallback=self.deepseek_fallback,
             log_fn=self.log,
         )
 
@@ -924,8 +848,6 @@ class StagedTranslationDaemon:
         item.nominal_cny = res.nominal_cny
         item.error = None
         manifest.videos_since_last_heartbeat += 1
-        if res.quota_after:
-            self._last_quota = AgyQuota(**{k: v for k, v in res.quota_after.items() if k in AgyQuota.__dataclass_fields__})
         manifest.save(self.manifest_path)
 
         if self.heartbeat_every_videos > 0 and manifest.videos_since_last_heartbeat >= self.heartbeat_every_videos:
@@ -946,12 +868,12 @@ class StagedTranslationDaemon:
         if flush_reason:
             self.flush_writebacks_to_nas(manifest, reason=flush_reason)
 
-    def _run_parallel_drain(self, manifest: TxManifest) -> AgyQuotaExhaustedError | None:
+    def _run_parallel_drain(self, manifest: TxManifest) -> GeminiQuotaExhaustedError | None:
         """Translate staged items using a bounded parallel pool; returns quota exception if hit."""
         active: dict[Future[MovieTranslationResult], StagedTxItem] = {}
-        quota_exc: AgyQuotaExhaustedError | None = None
+        quota_exc: GeminiQuotaExhaustedError | None = None
 
-        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="agy-tx") as pool:
+        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="gemini-tx") as pool:
             while True:
                 self._handle_quiet_transitions(manifest)
                 if quota_exc is None:
@@ -974,7 +896,7 @@ class StagedTranslationDaemon:
                     in_flight_ids = {x.item_id for x in active.values()}
                     try:
                         res = fut.result()
-                    except AgyQuotaExhaustedError as qexc:
+                    except GeminiQuotaExhaustedError as qexc:
                         if quota_exc is None:
                             quota_exc = qexc
                         continue
@@ -991,10 +913,12 @@ class StagedTranslationDaemon:
     def run(self) -> int:
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         manifest = TxManifest.load(self.manifest_path)
-        self._last_quota = self.quota_fn()
+        resolved_base, _ = resolve_gemini_api_config(api_base=self.api_base, api_key=self.api_key)
 
         self.log(
-            f"[Tx-Daemon] 启动独立翻译批处理 | 模型={self.model} (bs={self.batch_size}, effort={self.effort}, workers={self.workers}) | "
+            f"[Tx-Daemon] 启动独立翻译批处理 | 档位={self.profile} (Stage1={self.model} bs={self.batch_size}, "
+            f"Stage1.5={self.editor_model or 'off'}, Stage2={self.summary_model}, endpoint={resolved_base}, "
+            f"thinking={self.thinking_budget}, workers={self.workers}) | "
             f"监控目录={len(self.roots)} | 仅DualASR={self.dual_asr_only} | 静音窗={self.quiet_window or '无'} | "
             f"写回批次={self.writeback_batch_size} | 心跳=每 {self.heartbeat_every_videos} 部 | "
             f"自动升级旧DeepSeek={self.upgrade_deepseek} | 摘要双写={self.write_summary}(NFO={self.update_nfo})"
@@ -1032,30 +956,28 @@ class StagedTranslationDaemon:
                 qexc = self._run_parallel_drain(manifest)
                 if qexc is not None:
                     if self.once:
-                        self.log(f"[Tx-Daemon] ⛔ --once 模式下触及限额，已保存断点退出：{qexc}")
+                        self.log(f"[Tx-Daemon] ⛔ --once 模式下触及配额/余额不足，已保存断点退出：{qexc}")
                         self._emit_event(
                             "tx_quota_pause",
                             manifest,
                             detail={"reason": str(qexc), "once_exit": True},
-                            quota=qexc.quota,
                         )
                         return 0
-                    self._sleep_until_quota_reset(manifest, qexc)
+                    self._sleep_on_quota_exhausted(manifest, qexc)
                 continue
 
             try:
                 res = self._invoke_single_item(item)
-            except AgyQuotaExhaustedError as qexc:
+            except GeminiQuotaExhaustedError as qexc:
                 if self.once:
-                    self.log(f"[Tx-Daemon] ⛔ --once 模式下触及限额，已保存断点退出：{qexc}")
+                    self.log(f"[Tx-Daemon] ⛔ --once 模式下触及配额/余额不足，已保存断点退出：{qexc}")
                     self._emit_event(
                         "tx_quota_pause",
                         manifest,
                         detail={"reason": str(qexc), "once_exit": True},
-                        quota=qexc.quota,
                     )
                     return 0
-                self._sleep_until_quota_reset(manifest, qexc)
+                self._sleep_on_quota_exhausted(manifest, qexc)
                 continue
             except Exception as exc:
                 self.log(f"[Tx-Daemon] ❌ {item.video_stem} 翻译失败：{exc}")
@@ -1071,8 +993,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="whisperjav-translate-batch",
         description=(
-            "Decoupled NAS-aware translation batch daemon (consumes Dual-ASR .dual_asr.json / .ja.pass1.srt "
-            "with quiet-window NAS isolation, automatic 5-hour quota pause/resume, and Feishu heartbeats)."
+            "Decoupled NAS-aware translation batch daemon backed by direct Gemini Neon v1beta API "
+            "(consumes Dual-ASR .dual_asr.json / .ja.pass1.srt with quiet-window NAS isolation and Feishu heartbeats)."
         ),
     )
     parser.add_argument("roots", nargs="+", type=Path, help="NAS actress/media directories to watch & translate.")
@@ -1083,15 +1005,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="23:00-09:00",
         help="HH:MM-HH:MM window with ZERO NAS reads/writes (pass empty string '' to disable; default: 23:00-09:00).",
     )
-    parser.add_argument("--agy-bin", default=DEFAULT_AGY_BIN)
-    parser.add_argument("--model", default=DEFAULT_AGY_MODEL)
-    parser.add_argument("--effort", default=DEFAULT_AGY_EFFORT, choices=("low", "medium", "high", "xhigh", "max"))
-    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument(
+        "--profile",
+        default=DEFAULT_TRANSLATION_PROFILE,
+        choices=tuple(sorted(TRANSLATION_PROFILES)),
+        help="Hot-switchable quality/cost profile: hybrid (default: flash-3.5-lite draft + neon P4 polish & cached summary), neon (pure gemini-4-neon), fast (pure flash-3.5-lite).",
+    )
+    parser.add_argument("--api-base", default=None, help="Gemini API base URL (default: env or https://www.mnapi.com).")
+    parser.add_argument("--api-key", default=None, help="Gemini API key (default: env or ~/.config/WhisperJAV/gemini_site.env).")
+    parser.add_argument("--model", default=None, help="Override Stage 1 draft model ID (default: from --profile).")
+    parser.add_argument("--editor-model", default=None, help="Override Stage 1.5 P4 Chief Editor model ID (default: from --profile).")
+    parser.add_argument("--summary-model", default=None, help="Override Stage 2 summary model ID (default: from --profile).")
+    parser.add_argument(
+        "--polish",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable Stage 1.5 sparse P4 Chief Editor pass (default: from --profile).",
+    )
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=DEFAULT_GEMINI_THINKING_BUDGET,
+        help=f"Gemini thinkingBudget (default: {DEFAULT_GEMINI_THINKING_BUDGET}; -1 to omit).",
+    )
+    parser.add_argument("--batch-size", type=int, default=None, help="Override cues per Stage 1 batch (default: from --profile).")
     parser.add_argument(
         "--workers",
         type=int,
         default=DEFAULT_TX_WORKERS,
-        help=f"Number of parallel agy translation workers (default: {DEFAULT_TX_WORKERS}; remote LLM inference is the bottleneck).",
+        help=f"Number of parallel Gemini API translation workers (default: {DEFAULT_TX_WORKERS}).",
     )
     parser.add_argument(
         "--dual-asr-only",
@@ -1103,13 +1045,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--upgrade-deepseek",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Auto-upgrade existing DeepSeek subtitles when .dual_asr.json exists without .agy_meta.json (default: enabled).",
+        help="Auto-upgrade existing DeepSeek subtitles when .dual_asr.json exists without a completion meta sidecar (default: enabled).",
     )
     parser.add_argument(
         "--write-summary",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Generate RAG-ready plain-text <stem>.summary.txt on the final translation turn (default: enabled).",
+        help="Generate RAG-ready plain-text <stem>.summary.txt in Stage 2 (default: enabled).",
     )
     parser.add_argument(
         "--update-nfo",
@@ -1117,12 +1059,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Idempotently append/update the summary inside NAS <stem>.nfo <plot> during writeback (default: enabled).",
     )
-    parser.add_argument("--overwrite", action="store_true", help="Re-translate even if .agy_meta.json already exists.")
-    parser.add_argument("--min-five-hour-pct", type=int, default=DEFAULT_MIN_FIVE_HOUR_PCT)
-    parser.add_argument("--min-weekly-pct", type=int, default=DEFAULT_MIN_WEEKLY_PCT)
+    parser.add_argument(
+        "--deepseek-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable DeepSeek Tier-4 fallback for safety-blocked shards/summaries (default: enabled).",
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Re-translate even if completion meta sidecar already exists.")
     parser.add_argument("--writeback-batch-size", type=int, default=DEFAULT_TX_WRITEBACK_BATCH)
     parser.add_argument("--heartbeat-every-videos", type=int, default=DEFAULT_TX_HEARTBEAT_EVERY)
     parser.add_argument("--nas-poll-interval", type=float, default=DEFAULT_TX_POLL_INTERVAL_SEC)
+    parser.add_argument("--quota-recheck-sec", type=float, default=DEFAULT_QUOTA_RECHECK_SEC)
     parser.add_argument("--pre-quiet-pull-minutes", type=int, default=DEFAULT_PRE_QUIET_PULL_MINUTES)
     parser.add_argument("--on-event-hook", type=str, default=None, help="Feishu/event hook command receiving JSON on stdin.")
     parser.add_argument("--once", action="store_true", help="Single sweep: pull, translate, flush writebacks, then exit.")
@@ -1136,9 +1083,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.roots,
         staging_dir=args.staging_dir,
         quiet_window=qw,
-        agy_bin=args.agy_bin,
+        profile=args.profile,
+        api_base=args.api_base,
+        api_key=args.api_key,
         model=args.model,
-        effort=args.effort,
+        editor_model=args.editor_model,
+        summary_model=args.summary_model,
+        enable_polish=args.polish,
+        thinking_budget=args.thinking_budget,
         batch_size=args.batch_size,
         upgrade_deepseek=args.upgrade_deepseek,
         overwrite=args.overwrite,
@@ -1146,11 +1098,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers=args.workers,
         write_summary=args.write_summary,
         update_nfo=args.update_nfo,
-        min_five_hour_pct=args.min_five_hour_pct,
-        min_weekly_pct=args.min_weekly_pct,
+        deepseek_fallback=args.deepseek_fallback,
         writeback_batch_size=args.writeback_batch_size,
         heartbeat_every_videos=args.heartbeat_every_videos,
         nas_poll_interval=args.nas_poll_interval,
+        quota_recheck_sec=args.quota_recheck_sec,
         pre_quiet_pull_minutes=args.pre_quiet_pull_minutes,
         once=args.once,
         on_event_hook=args.on_event_hook,

@@ -6,12 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from whisperjav.batch.agy_translate import (
-    AgyQuota,
-    AgyQuotaExhaustedError,
+from whisperjav.batch.gemini_translate import (
+    GEMINI_META_SUFFIX,
+    GeminiQuotaExhaustedError,
     MovieTranslationResult,
     TranslationTarget,
-    parse_agy_reset_time,
 )
 from whisperjav.batch.feishu_hook import format_heartbeat_report
 from whisperjav.batch.hardware import (
@@ -100,20 +99,6 @@ def test_feishu_asr_only_hides_token_cost_and_translate_stage():
     assert "待拉取 70 → 待转录 15 → 待回写 5 → 已回写 10" in msg
 
 
-def test_parse_agy_reset_time_supports_utc_iso_and_local_cst():
-    tz8 = timezone(timedelta(hours=8))
-    ref = datetime(2026, 12, 5, 12, 0, tzinfo=tz8)
-    dt_utc = parse_agy_reset_time("2026-12-05T07:01:15Z", now=ref)
-    assert dt_utc is not None
-    assert dt_utc.hour == 15 and dt_utc.minute == 1
-
-    dt_cst = parse_agy_reset_time("2026-12-05 15:01 CST", now=ref)
-    assert dt_cst is not None
-    assert dt_cst.hour == 15 and dt_cst.minute == 1
-
-    assert parse_agy_reset_time("1970-01-01T00:00:00Z", now=ref) is None
-
-
 def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tmp_path: Path):
     nas_actress = tmp_path / "NAS" / "椎名心春"
     m1 = nas_actress / "MOVIE-1"
@@ -122,7 +107,7 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     for d in (m1, m2, m3):
         d.mkdir(parents=True)
 
-    # MOVIE-1: has Dual-ASR + old DeepSeek .chinese.srt (NO .agy_meta.json) + .nfo -> MUST upgrade, backup .deepseek.bak, and dual-write summary + NFO!
+    # MOVIE-1: has Dual-ASR + old DeepSeek .chinese.srt (NO meta sidecar) + .nfo -> MUST upgrade, backup .deepseek.bak, and dual-write summary + NFO!
     (m1 / "MOVIE-1.dual_asr.json").write_text('{"schema_version": 1, "items": [{"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "おはよう", "asr2": "おはよう", "cer": 0, "dist": 0}]}', encoding="utf-8")
     (m1 / "MOVIE-1.ja.pass1.chinese.srt").write_text("OLD_DEEPSEEK_SUB\n", encoding="utf-8")
     (m1 / "MOVIE-1.nfo").write_text("<?xml version='1.0' encoding='utf-8'?>\n<movie><title>M1</title><plot>原始剧情简介</plot></movie>\n", encoding="utf-8")
@@ -130,9 +115,9 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     # MOVIE-2: new Dual-ASR without Chinese SRT -> MUST translate
     (m2 / "MOVIE-2.dual_asr.json").write_text('{"schema_version": 1, "items": [{"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "こんばんは", "asr2": "こんばんは", "cer": 0, "dist": 0}]}', encoding="utf-8")
 
-    # MOVIE-3: already translated by agy (.agy_meta.json exists) -> MUST skip!
+    # MOVIE-3: already translated previously (legacy .agy_meta.json exists) -> MUST skip!
     (m3 / "MOVIE-3.dual_asr.json").write_text('{"schema_version": 1, "items": []}', encoding="utf-8")
-    (m3 / "MOVIE-3.ja.pass1.chinese.srt").write_text("ALREADY_AGY\n", encoding="utf-8")
+    (m3 / "MOVIE-3.ja.pass1.chinese.srt").write_text("ALREADY_DONE\n", encoding="utf-8")
     (m3 / "MOVIE-3.ja.pass1.chinese.srt.agy_meta.json").write_text('{"status": "ok"}', encoding="utf-8")
 
     tz8 = timezone(timedelta(hours=8))
@@ -145,23 +130,7 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
     def fake_sleep(sec: float):
         clock[0] = clock[0] + timedelta(seconds=sec)
 
-    quota_calls = {"n": 0}
     exhausted_once = {"done": False}
-
-    def fake_quota():
-        quota_calls["n"] += 1
-        # During sleep, quota resets once clock passes 03:00
-        if exhausted_once["done"] and clock[0] < datetime(2026, 12, 6, 3, 0, tzinfo=tz8):
-            return AgyQuota(
-                gemini_weekly_pct=90,
-                gemini_five_hour_pct=3,
-                gemini_five_hour_reset="2026-12-06 03:00 CST",
-            )
-        return AgyQuota(
-            gemini_weekly_pct=90,
-            gemini_five_hour_pct=80,
-            gemini_five_hour_reset="2026-12-06 08:00 CST",
-        )
 
     def fake_translate(tgt: TranslationTarget, **kwargs) -> MovieTranslationResult:
         # Movie 1 finishes right at 23:05 (inside quiet window -> MUST NOT write back to NAS yet!)
@@ -169,27 +138,24 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
             clock[0] = datetime(2026, 12, 5, 23, 5, tzinfo=tz8)
             assert kwargs.get("write_summary") is True
             assert kwargs.get("update_nfo") is False  # NEVER touch NAS NFO inside local translate turn
-            tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nAGY_MOVIE_1\n", encoding="utf-8")
-            tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+            tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nGEMINI_MOVIE_1\n", encoding="utf-8")
+            tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}{GEMINI_META_SUFFIX}").write_text('{"status":"ok"}', encoding="utf-8")
             tgt.output_zh_srt.with_name("MOVIE-1.summary.txt").write_text("【剧情总览】\n测试剧情1\n", encoding="utf-8")
             return MovieTranslationResult(
                 video_stem="MOVIE-1", source_kind="dual_asr", status="ok",
                 output_zh_srt=str(tgt.output_zh_srt), total_cues=1, elapsed_sec=10.0, nominal_cny=0.5,
             )
-        # Movie 2 hits 5-hour quota on first attempt, then succeeds after daemon sleeps until 03:00 reset!
+        # Movie 2 hits API quota exhausted on first attempt, sleeps, then succeeds on retry!
         if not exhausted_once["done"]:
             exhausted_once["done"] = True
-            raise AgyQuotaExhaustedError(
-                "5小时限额已触及保护阈值（剩余 3% <= 5%）",
-                quota=AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=3, gemini_five_hour_reset="2026-12-06 03:00 CST"),
-            )
-        # After quota recovery at 03:02 (still in quiet window!), verify MOVIE-1 STILL hasn't touched NAS SRT or NFO!
+            raise GeminiQuotaExhaustedError("insufficient_user_quota")
+        # Still inside quiet window -> verify MOVIE-1 STILL hasn't touched NAS SRT or NFO!
         assert (m1 / "MOVIE-1.ja.pass1.chinese.srt").read_text(encoding="utf-8") == "OLD_DEEPSEEK_SUB\n"
         assert "测试剧情1" not in (m1 / "MOVIE-1.nfo").read_text(encoding="utf-8")
         # Advance to 09:05 (quiet window ended!) when Movie 2 finishes so writeback flushes both!
         clock[0] = datetime(2026, 12, 6, 9, 5, tzinfo=tz8)
-        tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nAGY_MOVIE_2\n", encoding="utf-8")
-        tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+        tgt.output_zh_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nGEMINI_MOVIE_2\n", encoding="utf-8")
+        tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}{GEMINI_META_SUFFIX}").write_text('{"status":"ok"}', encoding="utf-8")
         return MovieTranslationResult(
             video_stem="MOVIE-2", source_kind="dual_asr", status="ok",
             output_zh_srt=str(tgt.output_zh_srt), total_cues=1, elapsed_sec=12.0, nominal_cny=0.6,
@@ -203,11 +169,9 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
         workers=1,
         writeback_batch_size=30,
         heartbeat_every_videos=2,  # trigger milestone after 2 movies
-        quota_resume_margin_sec=60.0,
         quota_recheck_sec=60.0,
         once=False,
         on_event=events.append,
-        quota_fn=fake_quota,
         translate_fn=fake_translate,
         now_fn=fake_now,
         sleep_fn=fake_sleep,
@@ -227,14 +191,14 @@ def test_translation_daemon_upgrades_deepseek_respects_quiet_and_quota_resume(tm
         daemon.run()
 
     # Verify A1: MOVIE-1 upgraded + backed up old DeepSeek; MOVIE-2 written; MOVIE-3 untouched
-    assert (m1 / "MOVIE-1.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("AGY_MOVIE_1")
+    assert (m1 / "MOVIE-1.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("GEMINI_MOVIE_1")
     assert (m1 / "MOVIE-1.ja.pass1.chinese.srt.deepseek.bak").read_text(encoding="utf-8") == "OLD_DEEPSEEK_SUB\n"
-    assert (m1 / "MOVIE-1.ja.pass1.chinese.srt.agy_meta.json").is_file()
+    assert (m1 / f"MOVIE-1.ja.pass1.chinese.srt{GEMINI_META_SUFFIX}").is_file()
     assert "测试剧情1" in (m1 / "MOVIE-1.summary.txt").read_text(encoding="utf-8")
     nfo_after = (m1 / "MOVIE-1.nfo").read_text(encoding="utf-8")
     assert "原始剧情简介" in nfo_after and "测试剧情1" in nfo_after and "--- 字幕分场摘要 ---" in nfo_after
-    assert (m2 / "MOVIE-2.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("AGY_MOVIE_2")
-    assert (m3 / "MOVIE-3.ja.pass1.chinese.srt").read_text(encoding="utf-8") == "ALREADY_AGY\n"
+    assert (m2 / "MOVIE-2.ja.pass1.chinese.srt").read_text(encoding="utf-8").strip().endswith("GEMINI_MOVIE_2")
+    assert (m3 / "MOVIE-3.ja.pass1.chinese.srt").read_text(encoding="utf-8") == "ALREADY_DONE\n"
 
     # Verify full lifecycle Feishu events & formatting
     ev_names = [e["event"] for e in events]
@@ -282,7 +246,7 @@ def test_translation_daemon_parallel_workers_and_dual_asr_only_archive_root(tmp_
             state["peak"] = max(state["peak"], state["cur"])
         time.sleep(0.05)
         tgt.output_zh_srt.write_text(f"1\n00:00:01,000 --> 00:00:02,000\nZH-{tgt.video_stem}\n", encoding="utf-8")
-        tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}.agy_meta.json").write_text('{"status":"ok"}', encoding="utf-8")
+        tgt.output_zh_srt.with_name(f"{tgt.output_zh_srt.name}{GEMINI_META_SUFFIX}").write_text('{"status":"ok"}', encoding="utf-8")
         tgt.output_zh_srt.with_name(f"{tgt.video_stem}.summary.txt").write_text(f"【剧情总览】\nSUM-{tgt.video_stem}\n", encoding="utf-8")
         with in_flight_lock:
             state["cur"] -= 1
@@ -300,7 +264,6 @@ def test_translation_daemon_parallel_workers_and_dual_asr_only_archive_root(tmp_
         workers=3,
         once=True,
         on_event=events.append,
-        quota_fn=lambda: AgyQuota(gemini_weekly_pct=90, gemini_five_hour_pct=85),
         translate_fn=fake_translate,
         log_fn=lambda _: None,
     )
