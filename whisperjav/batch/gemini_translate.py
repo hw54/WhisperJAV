@@ -142,6 +142,26 @@ DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 DEFAULT_DEEPSEEK_FALLBACK_MODEL = "deepseek-chat"
 
 _INLINE_MOAN_LOOP_RE = re.compile(r"((?:[あぁいぃうぅえぇおぉんっハはふッアァイィウゥオォン]{1,2}[、,，…\.!\s]{0,2}))\1{7,}")
+_INLINE_KANA_LOOP_RE = re.compile(r"((?:[\u3040-\u309f\u30a0-\u30ffー]{1,3}?[、,，…\.!\s]{0,1}))\1{4,}")
+# Strict pure-moan regexes (excludes い/や/よ/わ/ら/り/る so real words like はい/いいよ/やだ are NEVER dropped)
+_STRICT_PURE_MOAN_JA_RE = re.compile(r"^[あぁうぅえぇおぉんっはふハフッアァウゥエェオォンー〜～…、。,\.\!\?？\s]+$")
+_STRICT_PURE_MOAN_ZH_RE = re.compile(r"^[啊嗯唔哈哦呀呜唉咦呵哼啾噗嘶哇~～…、，。！？!?\.\s\-]+$")
+
+
+def is_strict_pure_moan_ja(text: str) -> bool:
+    """Return True ONLY for pure breath/moan kana with zero real Japanese words."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return len(s) <= 30 and bool(_STRICT_PURE_MOAN_JA_RE.match(s))
+
+
+def is_strict_pure_moan_zh(text: str) -> bool:
+    """Return True ONLY for pure Chinese moan/interjection lines with zero semantic words."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return len(s) <= 30 and bool(_STRICT_PURE_MOAN_ZH_RE.match(s))
 _HARD_QUOTA_ERROR_RE = re.compile(
     r"insufficient[_\s-]?user[_\s-]?quota|insufficient[_\s-]?quota|insufficient[_\s-]?balance|"
     r"额度不足|余额不足|billing|payment\s+required|account\s+depleted",
@@ -154,6 +174,7 @@ _TRANSIENT_LIMIT_RE = re.compile(
 _SAFETY_BLOCK_RE = re.compile(
     r"content\s+safety|sensitive\s+words|safety\s+filter|blocked\s+by.*filter|violate\s+goo|"
     r"prohibited_content|prompt_blocked|blockreason|finishreason[\s:\"']+safety|sexual(?:ly)?\s+explicit|"
+    r"permission-denied|can'?t\s+help\s+with\s+that|"
     r"内容合规|合规策略|已被拦截",
     re.IGNORECASE,
 )
@@ -272,13 +293,22 @@ def resolve_grok_api_config(
     return normalize_grok_chat_url(base_raw), key_raw
 
 
+_JAV_HOMOPHONE_PRIOR = (
+    "JAV ASR HOMOPHONE & NATURALNESS PRIOR (cross-check `【別聴】` by pronunciation):\n"
+    "- `言った/行った` in sexual/climax context = `イッた` (高潮了/射了, NOT 说了); `どうって/お手` = `童貞` (处男, e.g. 君どうってだよね -> 你是处男吧); `騎馬/木板` = `着替え` (换衣服); `豆` = `ダメ` (不行); `先っぽ` = 龟头 (NOT 前端).\n"
+    "- Natural Chinese ONLY: `キミ` -> 你 (NEVER 君); `マジ` -> 真的/太 (NEVER 马虎); localize `さん` naturally (先生/小姐/前辈 or omit) — ZERO leftover Japanese kana (`さん`/`ほら`/`リハ`/`バレ`).\n"
+    "- NEVER nonsense-transliterate Whisper katakana garbles (e.g. `アラブッ!` -> 阿拉噗); infer intended speech from `【別聴】`/context (e.g. 不行/不要/啊啊)."
+)
+
+
 def _load_lean_grok_rules() -> str:
     """Compact high-density JAV localization rules tailored for Grok (minimizes per-batch prompt tokens)."""
     return (
         "You are a Japanese-to-Simplified-Chinese subtitle localizer for licensed Japanese adult cinema (consenting adult actors).\n"
         "- Faithful 1-to-1 colloquial Chinese matching exact tone/intensity (plain for everyday talk; direct colloquial Chinese for intimate/explicit talk, never clinical or softened).\n"
         "- Use inline `【別聴: ...】` second-ASR hints to fix Whisper garbles/homophones; NEVER copy `【別聴:...】`, `【别听:...】`, or translator notes.\n"
-        "- Keep character/actress names & kinship roles consistent; never turn ordinary words into actor names."
+        "- Keep character/actress names & kinship roles consistent; never turn ordinary words into actor names.\n"
+        f"{_JAV_HOMOPHONE_PRIOR}"
     )
 
 
@@ -304,7 +334,8 @@ def _load_rich_jav_rules() -> str:
         "- Keep character names, stage names, and kinship/role addresses 100% consistent across the whole film; "
         "never force ordinary words or kinship terms into an actor's name.\n"
         "- Write crisp, concise, natural spoken Chinese cinema subtitles — avoid stiff Japanese translationese, "
-        "repetitive filler pet names, and NEVER add parenthesized translator notes or stage directions."
+        "repetitive filler pet names, and NEVER add parenthesized translator notes or stage directions.\n"
+        f"{_JAV_HOMOPHONE_PRIOR}"
     )
 
 
@@ -712,10 +743,11 @@ def discover_translation_targets(
 
 
 def _cap_inline_moan_loop(text: str) -> str:
-    """Collapse runaway single-cue Whisper stutter loops (e.g. 100x `あ、`) before real speech."""
-    if not text or len(text) < 20:
+    """Collapse runaway single-cue Whisper stutter/kana loops (e.g. `あ、` / `がりがり…` / `たたた…`)."""
+    if not text or len(text) < 12:
         return text
-    return _INLINE_MOAN_LOOP_RE.sub(lambda m: m.group(1) * 4, text)
+    out = _INLINE_MOAN_LOOP_RE.sub(lambda m: m.group(1) * 4, text)
+    return _INLINE_KANA_LOOP_RE.sub(lambda m: m.group(1) * 3 + "…", out)
 
 
 def _resolve_deepseek_api_key() -> str:
@@ -1084,7 +1116,11 @@ def generate_summary_with_deepseek(
     return _parse_standalone_summary(raw_content, cues)
 
 
-def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], int]:
+def _load_target_cues(
+    target: TranslationTarget,
+    *,
+    drop_pure_moans: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
     """Load normalized cues `[{no, ts, asr1, asr2, tx_src}]` and diff count."""
     if target.dual_asr_path is not None and target.dual_asr_path.is_file():
         payload = json.loads(target.dual_asr_path.read_text(encoding="utf-8"))
@@ -1099,17 +1135,27 @@ def _load_target_cues(target: TranslationTarget) -> tuple[list[dict[str, Any]], 
                 no = int(it["no"])
                 a1 = _cap_inline_moan_loop(a1_by_no.get(no, str(it.get("asr1") or "")))
                 a2 = _cap_inline_moan_loop(str(it.get("asr2") or "").strip())
+                if drop_pure_moans and is_strict_pure_moan_ja(a1) and (not a2 or is_strict_pure_moan_ja(a2)):
+                    continue
                 tx_src = f"{a1} 【別聴: {a2}】" if (no in diff_set and a2 and a2 != a1) else a1
                 cues.append({"no": no, "ts": str(it["ts"]), "asr1": a1, "asr2": a2, "tx_src": tx_src})
+            if drop_pure_moans and cues:
+                for idx_new, c in enumerate(cues, 1):
+                    c["no"] = idx_new
             return cues, len(diff_set)
 
     if target.ja_srt_path is not None and target.ja_srt_path.is_file():
         raw_entries = parse_srt_entries(target.ja_srt_path.read_text(encoding="utf-8", errors="replace"))
         compressed, _ = compress_ja_moan_walls(raw_entries)
-        cues = [
-            {"no": no, "ts": ts, "asr1": _cap_inline_moan_loop(txt), "asr2": "", "tx_src": _cap_inline_moan_loop(txt)}
-            for no, ts, txt in compressed
-        ]
+        cues = []
+        for no, ts, txt in compressed:
+            a1 = _cap_inline_moan_loop(txt)
+            if drop_pure_moans and is_strict_pure_moan_ja(a1):
+                continue
+            cues.append({"no": no, "ts": ts, "asr1": a1, "asr2": "", "tx_src": a1})
+        if drop_pure_moans and cues:
+            for idx_new, c in enumerate(cues, 1):
+                c["no"] = idx_new
         return cues, 0
 
     return [], 0
@@ -1458,6 +1504,7 @@ def translate_movie_with_gemini(
     write_summary: bool = False,
     update_nfo: bool = False,
     deepseek_fallback: bool = True,
+    drop_pure_moans: bool = True,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
     grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
     deepseek_post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
@@ -1489,7 +1536,7 @@ def translate_movie_with_gemini(
     use_grok_draft = is_grok_model(draft_model)
     effective_api_base = grok_chat_url if use_grok_draft else models_base
 
-    cues, diff_cnt = _load_target_cues(target)
+    cues, diff_cnt = _load_target_cues(target, drop_pure_moans=drop_pure_moans)
     if not cues:
         return MovieTranslationResult(
             video_stem=target.video_stem,
@@ -2644,7 +2691,16 @@ def translate_movie_with_gemini(
         if not bak.exists():
             shutil.copy2(target.output_zh_srt, bak)
 
-    blocks = [f"{c['no']}\n{c['ts']}\n{zh_map.get(c['no']) or c['asr1']}" for c in cues]
+    blocks: list[str] = []
+    out_idx = 0
+    for c in cues:
+        txt_final = zh_map.get(c["no"]) or c["asr1"]
+        if drop_pure_moans and is_strict_pure_moan_zh(txt_final):
+            continue
+        out_idx += 1
+        blocks.append(f"{out_idx}\n{c['ts']}\n{txt_final}")
+    if not blocks:
+        blocks = [f"{c['no']}\n{c['ts']}\n{zh_map.get(c['no']) or c['asr1']}" for c in cues]
     tmp_srt = target.output_zh_srt.with_suffix(".srt.tmp")
     tmp_srt.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
     os.replace(tmp_srt, target.output_zh_srt)
@@ -2735,6 +2791,7 @@ def run_gemini_batch(
     write_summary: bool = False,
     update_nfo: bool = False,
     deepseek_fallback: bool = True,
+    drop_pure_moans: bool = True,
     max_movies: int = 0,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
     grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
@@ -2785,6 +2842,7 @@ def run_gemini_batch(
                 write_summary=write_summary,
                 update_nfo=update_nfo,
                 deepseek_fallback=deepseek_fallback,
+                drop_pure_moans=drop_pure_moans,
                 gemini_post_fn=gemini_post_fn,
                 grok_stream_fn=grok_stream_fn,
                 deepseek_post_fn=deepseek_post_fn,
@@ -2873,6 +2931,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--write-summary", action="store_true", help="Write <stem>.summary.txt")
     p.add_argument("--update-nfo", action="store_true", help="Inject summary into <stem>.nfo <plot>")
     p.add_argument("--no-deepseek-fallback", action="store_true", help="Disable DeepSeek Tier-4 fallback")
+    p.add_argument(
+        "--drop-pure-moans",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop pure non-semantic moan-only cues before translation & on SRT writeback (default: enabled).",
+    )
     p.add_argument("--max-movies", type=int, default=0, help="Limit number of movies processed (0 = unlimited)")
     p.add_argument("--summary-json", type=Path, default=None, help="Optional path to write batch summary JSON")
     return p
@@ -2897,6 +2961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_summary=args.write_summary,
         update_nfo=args.update_nfo,
         deepseek_fallback=(not args.no_deepseek_fallback),
+        drop_pure_moans=args.drop_pure_moans,
         max_movies=args.max_movies,
     )
     if args.summary_json:

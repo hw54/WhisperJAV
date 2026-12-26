@@ -34,6 +34,7 @@ def test_asr_command_uses_recommended_anime_whisper_settings(tmp_path):
     assert "--pass1-model" in command
     assert command[command.index("--pass1-model") + 1] == "litagin/anime-whisper"
     assert "--translate" not in command
+    assert command[command.index("--pass1-sensitivity") + 1] == "aggressive"
     qwen_params = command[command.index("--pass1-qwen-params") + 1]
     assert json.loads(qwen_params) == {
         "framer": "vad-grouped",
@@ -41,9 +42,9 @@ def test_asr_command_uses_recommended_anime_whisper_settings(tmp_path):
         "timestamp_mode": "vad_only",
         "assembly_cleaner": "passthrough",
         "stepdown": False,
-        "max_group_duration": 5.0,
-        "chunk_threshold": 0.5,
-        "max_speech_duration": 5.0,
+        "max_group_duration": 3.5,
+        "chunk_threshold": 0.35,
+        "max_speech_duration": 3.5,
         "regroup_mode": "sentence_only",
     }
 

@@ -66,6 +66,58 @@ def parse_srt_ts_range(ts: str) -> tuple[float, float]:
     )
 
 
+def _format_srt_sec(sec: float) -> str:
+    ms_tot = max(0, int(round(sec * 1000.0)))
+    hh, rem = divmod(ms_tot, 3_600_000)
+    mm, rem = divmod(rem, 60_000)
+    ss, ms = divmod(rem, 1000)
+    return f"{hh:02d}:{mm:02d}:{ss:02d},{ms:03d}"
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？\?!…])\s*")
+
+
+def split_long_cues_on_pauses(
+    entries: Sequence[tuple[int, str, str]],
+    *,
+    max_dur_sec: float = 4.0,
+    min_sub_dur_sec: float = 0.8,
+) -> list[tuple[int, str, str]]:
+    """Split over-long multi-sentence Japanese cues (>max_dur_sec) on clear punctuation boundaries."""
+    out: list[tuple[int, str, str]] = []
+    for _no, ts, txt in entries:
+        s0, s1 = parse_srt_ts_range(ts)
+        dur = s1 - s0
+        clean = (txt or "").strip()
+        if dur <= max_dur_sec or len(clean) < 10:
+            out.append((len(out) + 1, ts, clean))
+            continue
+        raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(clean) if p.strip()]
+        # Merge tiny fragments (< 3 chars) into neighbor
+        parts: list[str] = []
+        for p in raw_parts:
+            if parts and len(p) < 3:
+                parts[-1] = parts[-1] + p
+            elif parts and len(parts[-1]) < 3:
+                parts[-1] = parts[-1] + p
+            else:
+                parts.append(p)
+        if len(parts) < 2 or (dur / len(parts)) < min_sub_dur_sec:
+            out.append((len(out) + 1, ts, clean))
+            continue
+        tot_chars = sum(len(p) for p in parts)
+        cur = s0
+        for idx, p in enumerate(parts):
+            if idx == len(parts) - 1:
+                nxt = s1
+            else:
+                share = max(min_sub_dur_sec, dur * (len(p) / max(1, tot_chars)))
+                nxt = min(s1 - min_sub_dur_sec * (len(parts) - 1 - idx), cur + share)
+            out.append((len(out) + 1, f"{_format_srt_sec(cur)} --> {_format_srt_sec(nxt)}", p))
+            cur = nxt
+    return out
+
+
 def normalize_hira(text: str) -> str:
     h = line_to_hira(text or "")
     return "".join(_HIRA_ALNUM_RE.findall(h))
@@ -528,7 +580,9 @@ def run_kotoba_dual_asr_worker(
     if not ja_srt_path.is_file():
         raise FileNotFoundError(f"JA SRT not found: {ja_srt_path}")
 
-    asr1_entries = parse_srt_entries(ja_srt_path.read_text(encoding="utf-8", errors="replace"))
+    asr1_entries = split_long_cues_on_pauses(
+        parse_srt_entries(ja_srt_path.read_text(encoding="utf-8", errors="replace"))
+    )
     video_stem = ja_srt_path.name.removesuffix(".ja.pass1.srt").removesuffix(".srt")
     if not asr1_entries:
         payload = build_dual_asr_archive_payload(

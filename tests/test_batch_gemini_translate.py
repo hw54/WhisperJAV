@@ -737,3 +737,73 @@ def test_grok_transient_outage_saves_checkpoint_without_deepseek(tmp_path, monke
         )
     assert ds_called is False
     assert tgt.output_zh_srt.with_suffix(".gemini_state.json").is_file()
+
+
+def test_cap_inline_kana_repetition_loops():
+    from whisperjav.batch.gemini_translate import _cap_inline_moan_loop
+
+    raw_gari = "お腹はほら、あっ…ぐりぐり" + "がり" * 30
+    out_gari = _cap_inline_moan_loop(raw_gari)
+    assert len(out_gari) < 30 and ("がり" * 5) not in out_gari
+
+    raw_ta = "た" * 60
+    assert _cap_inline_moan_loop(raw_ta) == "たたた…"
+
+    normal = "もうこんな30点とか取って…すみません。"
+    assert _cap_inline_moan_loop(normal) == normal
+
+
+def test_p0_homophone_prior_and_p1_strict_pure_moan_filter(tmp_path):
+    from whisperjav.batch.gemini_translate import (
+        _load_lean_grok_rules,
+        _load_rich_jav_rules,
+        _load_target_cues,
+        is_strict_pure_moan_ja,
+    )
+
+    # P0: homophone prior present in both Grok & Gemini rules
+    for rules in (_load_lean_grok_rules(), _load_rich_jav_rules()):
+        assert "イッた" in rules and "童貞" in rules and "アラブッ" in rules
+
+    # P1: strict pure-moan filter drops pure moans, NEVER drops real words like はい/いいよ/やだ
+    assert is_strict_pure_moan_ja("ああっ…んっ…") is True
+    assert is_strict_pure_moan_ja("はい") is False
+    assert is_strict_pure_moan_ja("いいよ") is False
+    assert is_strict_pure_moan_ja("やだ") is False
+
+    dual = tmp_path / "MOAN-001.dual_asr.json"
+    dual.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "items": [
+                    {"no": 1, "ts": "00:00:01,000 --> 00:00:03,000", "asr1": "ああっ…んっ", "asr2": "んっ"},
+                    {"no": 2, "ts": "00:00:04,000 --> 00:00:06,000", "asr1": "はい、わかりました", "asr2": ""},
+                    {"no": 3, "ts": "00:00:07,000 --> 00:00:09,000", "asr1": "ああっ", "asr2": "やめて"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tgt = discover_translation_targets([dual])[0]
+    cues_filtered, _ = _load_target_cues(tgt, drop_pure_moans=True)
+    # Cue 1 dropped, Cue 2 kept, Cue 3 kept because asr2 has real speech ("やめて")!
+    assert len(cues_filtered) == 2
+    assert [c["no"] for c in cues_filtered] == [1, 2]
+    assert cues_filtered[0]["asr1"] == "はい、わかりました"
+    assert cues_filtered[1]["asr2"] == "やめて"
+
+
+def test_p2_split_long_cues_on_pauses():
+    from whisperjav.batch.dual_asr import split_long_cues_on_pauses
+
+    entries = [
+        (1, "00:59:01,000 --> 00:59:09,000", "こんばんは…夜の検温のお時間ですよ。"),
+        (2, "00:59:10,000 --> 00:59:12,000", "大丈夫ですか?"),
+    ]
+    out = split_long_cues_on_pauses(entries, max_dur_sec=4.0)
+    assert len(out) == 3
+    assert out[0][2] == "こんばんは…"
+    assert out[1][2] == "夜の検温のお時間ですよ。"
+    assert out[2][2] == "大丈夫ですか?"

@@ -15,9 +15,9 @@ QWEN_PARAMS = {
     "timestamp_mode": "vad_only",
     "assembly_cleaner": "passthrough",
     "stepdown": False,
-    "max_group_duration": 5.0,
-    "chunk_threshold": 0.5,
-    "max_speech_duration": 5.0,
+    "max_group_duration": 3.5,
+    "chunk_threshold": 0.35,
+    "max_speech_duration": 3.5,
     "regroup_mode": "sentence_only",
 }
 
@@ -40,7 +40,7 @@ def build_asr_command(
         "--pass1-pipeline",
         "qwen",
         "--pass1-sensitivity",
-        "balanced",
+        "aggressive",
         "--pass1-qwen-params",
         json.dumps(QWEN_PARAMS, separators=(",", ":")),
         "--pass1-scene-detector",

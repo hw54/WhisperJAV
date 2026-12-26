@@ -227,6 +227,7 @@ class StagedTranslationDaemon:
         write_summary: bool = True,
         update_nfo: bool = True,
         deepseek_fallback: bool = True,
+        drop_pure_moans: bool = True,
         writeback_batch_size: int = DEFAULT_TX_WRITEBACK_BATCH,
         heartbeat_every_videos: int = DEFAULT_TX_HEARTBEAT_EVERY,
         nas_poll_interval: float = DEFAULT_TX_POLL_INTERVAL_SEC,
@@ -268,6 +269,7 @@ class StagedTranslationDaemon:
         self.write_summary = bool(write_summary)
         self.update_nfo = bool(update_nfo)
         self.deepseek_fallback = bool(deepseek_fallback)
+        self.drop_pure_moans = bool(drop_pure_moans)
         self.writeback_batch_size = max(1, int(writeback_batch_size))
         self.heartbeat_every_videos = max(0, int(heartbeat_every_videos))
         self.nas_poll_interval = max(1.0, float(nas_poll_interval))
@@ -812,6 +814,7 @@ class StagedTranslationDaemon:
             write_summary=self.write_summary,
             update_nfo=False,
             deepseek_fallback=self.deepseek_fallback,
+            drop_pure_moans=self.drop_pure_moans,
             log_fn=self.log,
         )
 
@@ -1076,6 +1079,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Enable DeepSeek Tier-4 fallback for safety-blocked shards/summaries (default: enabled).",
     )
+    parser.add_argument(
+        "--drop-pure-moans",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop pure non-semantic moan-only cues before translation & on SRT writeback (default: enabled).",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Re-translate even if completion meta sidecar already exists.")
     parser.add_argument("--writeback-batch-size", type=int, default=DEFAULT_TX_WRITEBACK_BATCH)
     parser.add_argument("--heartbeat-every-videos", type=int, default=DEFAULT_TX_HEARTBEAT_EVERY)
@@ -1110,6 +1119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_summary=args.write_summary,
         update_nfo=args.update_nfo,
         deepseek_fallback=args.deepseek_fallback,
+        drop_pure_moans=args.drop_pure_moans,
         writeback_batch_size=args.writeback_batch_size,
         heartbeat_every_videos=args.heartbeat_every_videos,
         nas_poll_interval=args.nas_poll_interval,
