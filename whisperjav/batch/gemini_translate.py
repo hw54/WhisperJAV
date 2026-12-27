@@ -1560,6 +1560,7 @@ def _default_grok_stream(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "User-Agent": "curl/8.5.0",
+            "Connection": "close",
         },
         method="POST",
     )
@@ -1637,9 +1638,15 @@ def call_grok_chat_completions(
         "messages": messages,
     }
 
+    _ssl_eof_re = re.compile(
+        r"unexpected_eof|eof\s+occurred|connection\s+reset|remote\s+disconnected|broken\s+pipe|ssl",
+        re.IGNORECASE,
+    )
     last_err = ""
     http_500_count = 0
-    for attempt in range(retries + 1):
+    ssl_eof_retries = max(retries, 4)
+    attempt = 0
+    while True:
         try:
             text, u = stream_fn(chat_url, payload, api_key=api_key, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -1667,6 +1674,7 @@ def call_grok_chat_completions(
                     ) from exc
             if attempt < retries:
                 sleep_fn(min(45.0, 5.0 * (2 ** attempt)))
+                attempt += 1
                 continue
             raise RuntimeError(last_err) from exc
         except (GeminiQuotaExhaustedError, GeminiSafetyBlockedError):
@@ -1678,8 +1686,10 @@ def call_grok_chat_completions(
             if _SAFETY_BLOCK_RE.search(err_s):
                 raise GeminiSafetyBlockedError(err_s) from exc
             last_err = err_s
-            if attempt < retries:
+            eff_max_retries = ssl_eof_retries if _ssl_eof_re.search(err_s) else retries
+            if attempt < eff_max_retries:
                 sleep_fn(min(45.0, 5.0 * (2 ** attempt)))
+                attempt += 1
                 continue
             raise RuntimeError(last_err) from exc
 
@@ -1688,6 +1698,7 @@ def call_grok_chat_completions(
             last_err = "empty stream content from Grok relay"
             if attempt < retries:
                 sleep_fn(min(30.0, 5.0 * (attempt + 1)))
+                attempt += 1
                 continue
             raise RuntimeError(last_err)
 

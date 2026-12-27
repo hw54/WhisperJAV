@@ -892,3 +892,30 @@ def test_low_trust_external_sub_gate_and_conditional_injection(tmp_path):
     final_srt = tgt.output_zh_srt.read_text(encoding="utf-8")
     assert "外挂参考" not in final_srt
     assert "你是处男吧" in final_srt
+
+
+def test_grok_ssl_unexpected_eof_rides_through_extended_backoff():
+    from whisperjav.batch.gemini_translate import call_grok_chat_completions
+
+    attempts = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky_stream(url, payload, *, api_key, timeout=240.0):
+        attempts["n"] += 1
+        if attempts["n"] <= 4:
+            raise urllib.error.URLError("[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol")
+        return "1|成功扛过闪断", {"prompt_tokens": 100, "completion_tokens": 10}
+
+    txt, usage = call_grok_chat_completions(
+        chat_url="https://api.mnapi.com/v1/chat/completions",
+        api_key="sk-test",
+        model="grok-4.5",
+        system_text="sys",
+        contents=[{"role": "user", "parts": [{"text": "1|テスト"}]}],
+        retries=2,  # even with retries=2, SSL EOF gets extended 4-retry ride-through (~75s)
+        stream_fn=flaky_stream,
+        sleep_fn=sleeps.append,
+    )
+    assert txt == "1|成功扛过闪断"
+    assert attempts["n"] == 5
+    assert sleeps == [5.0, 10.0, 20.0, 40.0]
