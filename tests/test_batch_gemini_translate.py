@@ -807,3 +807,88 @@ def test_p2_split_long_cues_on_pauses():
     assert out[0][2] == "こんばんは…"
     assert out[1][2] == "夜の検温のお時間ですよ。"
     assert out[2][2] == "大丈夫ですか?"
+
+
+def test_low_trust_external_sub_gate_and_conditional_injection(tmp_path):
+    from whisperjav.batch.gemini_translate import (
+        attach_low_trust_ext_hints,
+        evaluate_external_sub_gate,
+        find_external_chinese_subtitle,
+    )
+
+    # 1. Build 12 dual_asr cues: 2 diff cues (no=1, no=5), 10 clean non-diff cues
+    items = []
+    for i in range(1, 13):
+        t0 = i * 5
+        t1 = t0 + 3
+        a1 = "キミのお手だよね" if i == 1 else ("アラブッ!" if i == 5 else f"普通のセリフ{i}")
+        a2 = "君どうってだよね" if i == 1 else ("あらべ" if i == 5 else a1)
+        items.append(
+            {
+                "no": i,
+                "ts": f"00:00:{t0:02d},000 --> 00:00:{t1:02d},000",
+                "asr1": a1,
+                "asr2": a2,
+                "cer": 0.5 if i in (1, 5) else 0.0,
+                "dist": 4 if i in (1, 5) else 0,
+            }
+        )
+    dual = tmp_path / "EXT-001.dual_asr.json"
+    dual.write_text(json.dumps({"schema_version": 1, "items": items}, ensure_ascii=False), encoding="utf-8")
+
+    # Valid Chinese external sub shifted by +2.0s (so best_dt = -2.0s) + 1 ad line
+    ext_lines = ["1\n00:00:00,000 --> 00:00:02,000\n本片由 X1080X.TV 压制制作 https://www.hdd600.com\n"]
+    for i in range(1, 13):
+        t0 = i * 5 + 2
+        t1 = t0 + 3
+        txt = "你是处男吧" if i == 1 else ("真的不可以" if i == 5 else f"普通台词{i}")
+        ext_lines.append(f"{i + 1}\n00:00:{t0:02d},000 --> 00:00:{t1:02d},000\n{txt}\n")
+    ext_chs = tmp_path / "EXT-001-C.chs.srt"
+    ext_chs.write_text("\n".join(ext_lines), encoding="utf-8")
+
+    # Negative controls: Korean sub & split-CD sub
+    ext_ko = tmp_path / "EXT-001-KO.srt"
+    ext_ko.write_text("\n".join(f"{i}\n00:00:{i*5:02d},000 --> 00:00:{i*5+2:02d},000\n안녕하세요 테스트입니다\n" for i in range(1, 13)), encoding="utf-8")
+    ext_cd = tmp_path / "EXT-001-A.DMM.srt"
+    ext_cd.write_text("\n".join(ext_lines), encoding="utf-8")
+
+    assert find_external_chinese_subtitle(tmp_path, "EXT-001") == ext_chs
+    assert evaluate_external_sub_gate(items, ext_ko)["pass"] is False
+    assert evaluate_external_sub_gate(items, ext_cd)["pass"] is False
+
+    # End-to-end translate_movie_with_gemini check: only diff cues (#1, #5) get 【外挂参考: ...】,
+    # system prompt gets LOW-TRUST rule, and leaked 【外挂参考:...】 is stripped on writeback!
+    tgt = discover_translation_targets([dual])[0]
+    assert tgt.ext_sub_path == ext_chs
+    captured_sys: list[str] = []
+    captured_user: list[str] = []
+
+    def fake_grok(url, payload, *, api_key, timeout=240.0):
+        captured_sys.append(payload["messages"][0]["content"])
+        captured_user.append(payload["messages"][-1]["content"])
+        # Intentionally echo a leaked 【外挂参考:...】 tag on line 1 to verify sanitizer strips it
+        out = [f"{i}|普通台词{i}" for i in range(1, 13)]
+        out[0] = "1|你是处男吧 【外挂参考: 你是处男吧】"
+        out[4] = "5|真的不可以"
+        return "\n".join(out), {"prompt_tokens": 300, "completion_tokens": 100}
+
+    res = translate_movie_with_gemini(
+        tgt,
+        profile="grok",
+        api_base="https://api.mnapi.com",
+        api_key="sk-test",
+        ext_sub_ref=True,
+        grok_stream_fn=fake_grok,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert res.status == "ok"
+    assert "LOW-TRUST EXTERNAL SUBTITLE HINT" in captured_sys[0]
+    assert "【外挂参考: 你是处男吧】" in captured_user[0]
+    assert "【外挂参考: 真的不可以】" in captured_user[0]
+    # Clean non-diff cue #2 MUST NOT receive external hint!
+    assert "普通台词2" not in captured_user[0]
+    # Leaked tag stripped from final SRT!
+    final_srt = tgt.output_zh_srt.read_text(encoding="utf-8")
+    assert "外挂参考" not in final_srt
+    assert "你是处男吧" in final_srt

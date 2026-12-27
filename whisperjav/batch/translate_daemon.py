@@ -24,6 +24,7 @@ from .gemini_translate import (
     GeminiQuotaExhaustedError,
     MovieTranslationResult,
     TranslationTarget,
+    find_external_chinese_subtitle,
     has_completed_tx_meta,
     inject_summary_into_nfo,
     is_grok_model,
@@ -94,6 +95,7 @@ class StagedTxItem:
     nas_nfo: str | None = None
     nas_summary_txt: str | None = None
     local_summary_txt: str | None = None
+    local_ext_sub: str | None = None
     status: str = "staged"  # staged | translated | written_back | failed
     total_cues: int = 0
     elapsed_sec: float = 0.0
@@ -127,6 +129,7 @@ class StagedTxItem:
             nas_nfo=data.get("nas_nfo"),
             nas_summary_txt=data.get("nas_summary_txt"),
             local_summary_txt=data.get("local_summary_txt"),
+            local_ext_sub=data.get("local_ext_sub"),
             status=str(data.get("status") or "staged"),
             total_cues=int(data.get("total_cues") or 0),
             elapsed_sec=float(data.get("elapsed_sec") or 0.0),
@@ -228,6 +231,7 @@ class StagedTranslationDaemon:
         update_nfo: bool = True,
         deepseek_fallback: bool = True,
         drop_pure_moans: bool = True,
+        ext_sub_ref: bool = True,
         writeback_batch_size: int = DEFAULT_TX_WRITEBACK_BATCH,
         heartbeat_every_videos: int = DEFAULT_TX_HEARTBEAT_EVERY,
         nas_poll_interval: float = DEFAULT_TX_POLL_INTERVAL_SEC,
@@ -270,6 +274,7 @@ class StagedTranslationDaemon:
         self.update_nfo = bool(update_nfo)
         self.deepseek_fallback = bool(deepseek_fallback)
         self.drop_pure_moans = bool(drop_pure_moans)
+        self.ext_sub_ref = bool(ext_sub_ref)
         self.writeback_batch_size = max(1, int(writeback_batch_size))
         self.heartbeat_every_videos = max(0, int(heartbeat_every_videos))
         self.nas_poll_interval = max(1.0, float(nas_poll_interval))
@@ -489,6 +494,13 @@ class StagedTranslationDaemon:
                         dst_sc = local_dir / ".story_persona_card.json"
                         _atomic_copy_file(sc_src, dst_sc)
                         local_sc = str(dst_sc)
+                    local_ext_sub: str | None = None
+                    if self.ext_sub_ref:
+                        ext_src = find_external_chinese_subtitle(parent, stem)
+                        if ext_src is not None and ext_src.is_file():
+                            dst_ext = local_dir / ext_src.name
+                            _atomic_copy_file(ext_src, dst_ext)
+                            local_ext_sub = str(dst_ext)
                 except OSError as exc:
                     self.log(f"[Tx-Pull] 拉取失败跳过 {stem}: {exc}")
                     continue
@@ -518,6 +530,7 @@ class StagedTranslationDaemon:
                     local_zh_srt=str(local_zh),
                     local_meta_json=str(local_meta),
                     local_summary_txt=str(local_summary),
+                    local_ext_sub=local_ext_sub,
                     status="staged",
                 )
                 pulled += 1
@@ -792,6 +805,7 @@ class StagedTranslationDaemon:
             nfo_path=Path(item.local_nfo) if item.local_nfo else None,
             output_zh_srt=Path(item.local_zh_srt),
             story_card_path=Path(item.local_story_card) if item.local_story_card else None,
+            ext_sub_path=Path(item.local_ext_sub) if item.local_ext_sub else None,
         )
 
     def _invoke_single_item(self, item: StagedTxItem) -> MovieTranslationResult:
@@ -815,6 +829,7 @@ class StagedTranslationDaemon:
             update_nfo=False,
             deepseek_fallback=self.deepseek_fallback,
             drop_pure_moans=self.drop_pure_moans,
+            ext_sub_ref=self.ext_sub_ref,
             log_fn=self.log,
         )
 
@@ -1085,6 +1100,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Drop pure non-semantic moan-only cues before translation & on SRT writeback (default: enabled).",
     )
+    parser.add_argument(
+        "--ext-sub-ref",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use gated low-trust sibling Chinese external subtitle hints on uncertain ASR diff cues (default: enabled).",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Re-translate even if completion meta sidecar already exists.")
     parser.add_argument("--writeback-batch-size", type=int, default=DEFAULT_TX_WRITEBACK_BATCH)
     parser.add_argument("--heartbeat-every-videos", type=int, default=DEFAULT_TX_HEARTBEAT_EVERY)
@@ -1120,6 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         update_nfo=args.update_nfo,
         deepseek_fallback=args.deepseek_fallback,
         drop_pure_moans=args.drop_pure_moans,
+        ext_sub_ref=args.ext_sub_ref,
         writeback_batch_size=args.writeback_batch_size,
         heartbeat_every_videos=args.heartbeat_every_videos,
         nas_poll_interval=args.nas_poll_interval,

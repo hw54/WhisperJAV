@@ -16,6 +16,7 @@ from typing import Any
 
 from .dual_asr import (
     DEFAULT_DUAL_ASR_NAS_SUFFIX,
+    parse_srt_ts_range,
     select_dual_asr_diff_lines,
 )
 from .name_glossary import parse_srt_entries
@@ -299,6 +300,220 @@ _JAV_HOMOPHONE_PRIOR = (
     "- Natural Chinese ONLY: `キミ` -> 你 (NEVER 君); `マジ` -> 真的/太 (NEVER 马虎); localize `さん` naturally (先生/小姐/前辈 or omit) — ZERO leftover Japanese kana (`さん`/`ほら`/`リハ`/`バレ`).\n"
     "- NEVER nonsense-transliterate Whisper katakana garbles (e.g. `アラブッ!` -> 阿拉噗); infer intended speech from `【別聴】`/context (e.g. 不行/不要/啊啊)."
 )
+
+
+_LOW_TRUST_EXT_REF_RULE = (
+    "\nLOW-TRUST EXTERNAL SUBTITLE HINT (`【外挂参考: ...】`, ONLY on uncertain ASR lines):\n"
+    "- Japanese ASR (`asr1` + `【別聴】`) is ALWAYS the primary ground truth; `【外挂参考】` is unverified and may be mistranslated, inverted, or misaligned.\n"
+    "- ONLY use `【外挂参考】` when it phonetically/contextually resolves an obvious Whisper garble or homophone; if the Japanese is clear and `【外挂参考】` contradicts it, STRICTLY IGNORE `【外挂参考】`. NEVER copy `【外挂参考:...】` into output."
+)
+
+_EXT_ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_EXT_KO_CHAR_RE = re.compile(r"[\uac00-\ud7af]")
+_EXT_AD_LINE_RE = re.compile(
+    r"(?:https?://|\.com|\.tv|\.net|压制|字幕组|公众号|微信|QQ群|博彩|澳门|葡京|X1080X|hdd600)",
+    re.IGNORECASE,
+)
+_EXT_SPLIT_CD_RE = re.compile(r"[-_](?:A|B|CD1|CD2|PART1|PART2)(?:\.|$)", re.IGNORECASE)
+_EXT_ASS_DIALOGUE_RE = re.compile(
+    r"^Dialogue:\s*\d+,(\d+:\d{2}:\d{2}\.\d{1,3}),(\d+:\d{2}:\d{2}\.\d{1,3}),[^,]*,[^,]*,\d+,\d+,\d+,[^,]*,(.*)$"
+)
+_EXT_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_EXT_SHORT_KATA_RE = re.compile(r"^[ァ-ヶー・！？!?…\s]{2,12}$")
+
+
+def _parse_ass_ts_sec(ts: str) -> float:
+    parts = ts.strip().split(":")
+    if len(parts) != 3:
+        return 0.0
+    return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+
+
+def _load_external_sub_spans(ext_path: Path) -> list[tuple[float, float, str]]:
+    """Parse external `.srt` or `.ass`/`.ssa` into `(start_sec, end_sec, text)` spans."""
+    raw = ext_path.read_bytes()
+    txt = ""
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "utf-16"):
+        try:
+            txt = raw.decode(enc)
+            break
+        except Exception:
+            continue
+    if not txt:
+        txt = raw.decode("utf-8", errors="replace")
+
+    spans: list[tuple[float, float, str]] = []
+    suf = ext_path.suffix.lower()
+    if suf in (".ass", ".ssa"):
+        for ln in txt.splitlines():
+            m = _EXT_ASS_DIALOGUE_RE.match(ln.strip())
+            if not m:
+                continue
+            s0 = _parse_ass_ts_sec(m.group(1))
+            s1 = _parse_ass_ts_sec(m.group(2))
+            body = _EXT_ASS_TAG_RE.sub("", m.group(3)).replace("\\N", " / ").replace("\\n", " / ").strip()
+            if body:
+                spans.append((s0, s1, body))
+    else:
+        for _no, ts_str, body in parse_srt_entries(txt):
+            s0, s1 = parse_srt_ts_range(ts_str)
+            clean = body.replace("\n", " / ").strip()
+            if clean:
+                spans.append((s0, s1, clean))
+    return spans
+
+
+def find_external_chinese_subtitle(folder: Path, video_stem: str) -> Path | None:
+    """Find the best candidate sibling external subtitle (excluding WhisperJAV outputs & split-CD files)."""
+    if not folder.is_dir():
+        return None
+    candidates: list[tuple[int, str, Path]] = []
+    for p in folder.iterdir():
+        if not p.is_file():
+            continue
+        name = p.name
+        low = name.lower()
+        if not low.endswith((".srt", ".ass", ".ssa")):
+            continue
+        if (
+            low.endswith(".ja.pass1.srt")
+            or low.endswith(".ja.pass2.srt")
+            or low.endswith(".ja.pass1.chinese.srt")
+            or low.endswith(".deepseek.srt")
+            or ".bak" in low
+            or ".tmp" in low
+        ):
+            continue
+        if _EXT_SPLIT_CD_RE.search(p.stem):
+            continue
+        # Rank: prefer .chs/.zh/-C .srt over generic .srt over .ass/.ssa
+        rank = 50
+        if low.endswith(".srt"):
+            rank -= 20
+        if any(tok in low for tok in (".chs.", ".zh.", ".zh-cn.", "-c.", ".sc.")):
+            rank -= 15
+        if video_stem.lower() in low:
+            rank -= 10
+        candidates.append((rank, name, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    return candidates[0][2]
+
+
+def evaluate_external_sub_gate(
+    cues: Sequence[dict[str, Any]],
+    ext_path: Path,
+) -> dict[str, Any]:
+    """Guardrail 1: language, ad-strip, constant-offset cross-correlation & drift check."""
+    if not ext_path or not ext_path.is_file():
+        return {"pass": False, "reason": "missing_file", "ext_clean": []}
+    if _EXT_SPLIT_CD_RE.search(ext_path.stem):
+        return {"pass": False, "reason": "split_cd_filename", "ext_clean": []}
+    raw_spans = _load_external_sub_spans(ext_path)
+    if len(raw_spans) < 10:
+        return {"pass": False, "reason": f"too_few_cues({len(raw_spans)})", "ext_clean": []}
+
+    ext_clean: list[tuple[float, float, str]] = []
+    ads_stripped = 0
+    for s0, s1, body in raw_spans:
+        if _EXT_AD_LINE_RE.search(body):
+            ads_stripped += 1
+            continue
+        ext_clean.append((s0, s1, body))
+    if len(ext_clean) < 10:
+        return {"pass": False, "reason": "too_few_after_ad_strip", "ext_clean": []}
+
+    all_txt = "".join(t for _, _, t in ext_clean)
+    zh_n = len(_EXT_ZH_CHAR_RE.findall(all_txt))
+    ko_n = len(_EXT_KO_CHAR_RE.findall(all_txt))
+    tot_n = max(1, len(re.sub(r"\s+", "", all_txt)))
+    zh_ratio = zh_n / tot_n
+    if ko_n > zh_n or zh_ratio < 0.45:
+        return {"pass": False, "reason": f"non_chinese(zh={zh_ratio:.2f},ko={ko_n})", "ext_clean": []}
+
+    our_spans = [parse_srt_ts_range(str(c.get("ts") or "")) for c in cues]
+    if not our_spans:
+        return {"pass": False, "reason": "no_our_cues", "ext_clean": []}
+
+    def _overlap_metrics(spans: list[tuple[float, float]], dt: float) -> tuple[float, float]:
+        if not spans:
+            return 0.0, 0.0
+        hit = 0
+        inter_sec = 0.0
+        j = 0
+        m = len(ext_clean)
+        for os0, os1 in spans:
+            while j < m and (ext_clean[j][1] + dt) < (os0 - 1.0):
+                j += 1
+            k = j
+            matched = False
+            while k < m and (ext_clean[k][0] + dt) <= (os1 + 1.0):
+                es, ee, _ = ext_clean[k]
+                if (ee + dt) >= (os0 - 1.0):
+                    matched = True
+                    ov = min(os1, ee + dt) - max(os0, es + dt)
+                    if ov > 0.0:
+                        inter_sec += ov
+                k += 1
+            if matched:
+                hit += 1
+        return hit / len(spans), inter_sec
+
+    dt_candidates = sorted((step * 0.5 for step in range(-30, 31)), key=lambda d: (abs(d), d))
+    best_dt, best_rate, best_inter = 0.0, -1.0, -1.0
+    for dt in dt_candidates:
+        r, inter = _overlap_metrics(our_spans, dt)
+        if (inter, r) > (best_inter, best_rate):
+            best_dt, best_rate, best_inter = dt, r, inter
+
+    drift = 0.0
+    if len(our_spans) >= 20:
+        mid = len(our_spans) // 2
+        first_dt = max(dt_candidates, key=lambda d: (_overlap_metrics(our_spans[:mid], d)[1], -abs(d)))
+        second_dt = max(dt_candidates, key=lambda d: (_overlap_metrics(our_spans[mid:], d)[1], -abs(d)))
+        drift = abs(second_dt - first_dt)
+
+    ok = best_rate >= 0.60 and drift <= 2.5
+    return {
+        "pass": ok,
+        "reason": "ok" if ok else f"misaligned(rate={best_rate:.2f},drift={drift:.1f}s)",
+        "zh_ratio": round(zh_ratio, 2),
+        "ads_stripped": ads_stripped,
+        "best_dt": best_dt,
+        "drift_sec": drift,
+        "our_overlap_pct": round(best_rate * 100, 1),
+        "ext_clean": ext_clean if ok else [],
+    }
+
+
+def attach_low_trust_ext_hints(
+    cues: list[dict[str, Any]],
+    ext_path: Path | None,
+) -> tuple[int, dict[str, Any]]:
+    """Guardrail 1+2: validate external subtitle and append `【外挂参考: ...】` ONLY on uncertain/diff cues."""
+    if ext_path is None or not ext_path.is_file() or not cues:
+        return 0, {"pass": False, "reason": "none"}
+    gate = evaluate_external_sub_gate(cues, ext_path)
+    if not gate.get("pass"):
+        return 0, gate
+    ext_clean: list[tuple[float, float, str]] = gate["ext_clean"]
+    dt = float(gate["best_dt"])
+    attached = 0
+    for c in cues:
+        tx_src = str(c.get("tx_src") or "")
+        a1 = str(c.get("asr1") or "").strip()
+        is_uncertain = ("【別聴:" in tx_src) or bool(_EXT_SHORT_KATA_RE.match(a1))
+        if not is_uncertain:
+            continue
+        s0, s1 = parse_srt_ts_range(str(c.get("ts") or ""))
+        hits = [t for es, ee, t in ext_clean if (ee + dt) >= (s0 - 0.8) and (es + dt) <= (s1 + 0.8)]
+        if not hits:
+            continue
+        hint = " / ".join(hits)[:60]
+        c["tx_src"] = f"{tx_src} 【外挂参考: {hint}】"
+        attached += 1
+    return attached, gate
 
 
 def _load_lean_grok_rules() -> str:
@@ -680,6 +895,7 @@ class TranslationTarget:
     nfo_path: Path | None
     output_zh_srt: Path
     story_card_path: Path | None = None
+    ext_sub_path: Path | None = None
 
 
 def discover_translation_targets(
@@ -728,6 +944,7 @@ def discover_translation_targets(
         direct_nfo = parent / f"{stem}.nfo"
         nfo_p = direct_nfo if direct_nfo.is_file() else find_nfo_for_video(parent / f"{stem}.mp4").path
         sc_p = parent / ".story_persona_card.json"
+        ext_sub_p = find_external_chinese_subtitle(parent, stem)
         targets.append(
             TranslationTarget(
                 video_stem=stem,
@@ -737,6 +954,7 @@ def discover_translation_targets(
                 nfo_path=nfo_p if (nfo_p is not None and nfo_p.is_file()) else None,
                 output_zh_srt=out_srt,
                 story_card_path=sc_p if sc_p.is_file() else None,
+                ext_sub_path=ext_sub_p,
             )
         )
     return targets
@@ -1505,6 +1723,7 @@ def translate_movie_with_gemini(
     update_nfo: bool = False,
     deepseek_fallback: bool = True,
     drop_pure_moans: bool = True,
+    ext_sub_ref: bool = True,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
     grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
     deepseek_post_fn: Callable[..., dict[str, Any]] = _default_deepseek_post,
@@ -1537,6 +1756,14 @@ def translate_movie_with_gemini(
     effective_api_base = grok_chat_url if use_grok_draft else models_base
 
     cues, diff_cnt = _load_target_cues(target, drop_pure_moans=drop_pure_moans)
+    ext_hints_attached = 0
+    if ext_sub_ref and target.ext_sub_path is not None and cues:
+        ext_hints_attached, ext_gate = attach_low_trust_ext_hints(cues, target.ext_sub_path)
+        if ext_hints_attached > 0:
+            log_fn(
+                f"  [gemini/{target.video_stem}] 外挂低信任参考已启用：{target.ext_sub_path.name} "
+                f"(Δt={ext_gate.get('best_dt', 0.0):+.1f}s, 重合={ext_gate.get('our_overlap_pct', 0.0):.1f}%, 注入 {ext_hints_attached} 条分歧句)"
+            )
     if not cues:
         return MovieTranslationResult(
             video_stem=target.video_stem,
@@ -1558,10 +1785,11 @@ def translate_movie_with_gemini(
         batches[-2] = list(batches[-2]) + list(batches[-1])
         batches.pop()
     # Keep MOVIE CONTEXT inside static systemInstruction for Gemini; use lean high-density rules for Grok
+    ext_ref_block = _LOW_TRUST_EXT_REF_RULE if ext_hints_attached > 0 else ""
     if use_grok_draft:
-        primary_system = f"{_load_lean_grok_rules()}\n\n{GROK_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
+        primary_system = f"{_load_lean_grok_rules()}{ext_ref_block}\n\n{GROK_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
     else:
-        primary_system = f"{_load_rich_jav_rules()}\n\n{GEMINI_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
+        primary_system = f"{_load_rich_jav_rules()}{ext_ref_block}\n\n{GEMINI_OUTPUT_PROTOCOL}\n\n=== MOVIE CONTEXT ===\n{ctx_block}"
 
     def _ts_to_sec(ts: str) -> float:
         m = re.match(r"(\d+):(\d+):(\d+)", ts or "")
@@ -2792,6 +3020,7 @@ def run_gemini_batch(
     update_nfo: bool = False,
     deepseek_fallback: bool = True,
     drop_pure_moans: bool = True,
+    ext_sub_ref: bool = True,
     max_movies: int = 0,
     gemini_post_fn: Callable[..., dict[str, Any]] = _default_gemini_post,
     grok_stream_fn: Callable[..., tuple[str, dict[str, Any]]] = _default_grok_stream,
@@ -2843,6 +3072,7 @@ def run_gemini_batch(
                 update_nfo=update_nfo,
                 deepseek_fallback=deepseek_fallback,
                 drop_pure_moans=drop_pure_moans,
+                ext_sub_ref=ext_sub_ref,
                 gemini_post_fn=gemini_post_fn,
                 grok_stream_fn=grok_stream_fn,
                 deepseek_post_fn=deepseek_post_fn,
@@ -2937,6 +3167,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Drop pure non-semantic moan-only cues before translation & on SRT writeback (default: enabled).",
     )
+    p.add_argument(
+        "--ext-sub-ref",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use gated low-trust sibling Chinese external subtitle hints on uncertain ASR diff cues (default: enabled).",
+    )
     p.add_argument("--max-movies", type=int, default=0, help="Limit number of movies processed (0 = unlimited)")
     p.add_argument("--summary-json", type=Path, default=None, help="Optional path to write batch summary JSON")
     return p
@@ -2962,6 +3198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         update_nfo=args.update_nfo,
         deepseek_fallback=(not args.no_deepseek_fallback),
         drop_pure_moans=args.drop_pure_moans,
+        ext_sub_ref=args.ext_sub_ref,
         max_movies=args.max_movies,
     )
     if args.summary_json:
