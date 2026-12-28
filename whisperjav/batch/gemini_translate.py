@@ -1155,7 +1155,34 @@ def _is_valid_summary(formatted: str) -> bool:
     txt = (formatted or "").strip()
     if not txt or _REFUSAL_TEXT_RE.search(txt):
         return False
-    return ("【剧情总览】" in txt) or ("【分场时间轴】" in txt)
+    if ("【剧情总览】" not in txt) and ("【分场时间轴】" not in txt):
+        return False
+
+    # Deterministic template-repetition & format-collapse gate on timeline lines
+    tl_lines = [ln.strip() for ln in txt.splitlines() if re.match(r"^\d{2}:\d{2}:\d{2}", ln.strip())]
+    if len(tl_lines) >= 3:
+        # 1. Raw unparsed pipe leaks (e.g. `】卧室沙发裸体|...`)
+        if sum(1 for ln in tl_lines if "|" in ln) >= 2:
+            return False
+        # 2. Duplicate start timestamps collapsing timeline (e.g. `01:30:54` x4)
+        ts_counts: dict[str, int] = {}
+        phrase_counts: dict[str, int] = {}
+        for ln in tl_lines:
+            start_ts = ln[:8]
+            ts_counts[start_ts] = ts_counts.get(start_ts, 0) + 1
+            if ts_counts[start_ts] >= 3:
+                return False
+            body = re.sub(r"^\d{2}:\d{2}:\d{2}[^\]]+\]\s*", "", ln)
+            seen_in_line: set[str] = set()
+            for i in range(0, max(0, len(body) - 7)):
+                sub = body[i : i + 8]
+                if not re.search(r"[，。、\s]", sub):
+                    seen_in_line.add(sub)
+            for sub in seen_in_line:
+                phrase_counts[sub] = phrase_counts.get(sub, 0) + 1
+                if phrase_counts[sub] >= 4:
+                    return False
+    return True
 
 
 def _parse_standalone_summary(raw_text: str, cues: Sequence[dict[str, Any]]) -> str:
@@ -1274,6 +1301,8 @@ def _build_summary_schema_lines(cues: Sequence[dict[str, Any]], *, neutral: bool
         "HIGHLIGHT|<1句话点出本作与同类片最不同的独特亮点或记忆点>\n"
         f"Then list {seg_range} chronological self-contained scene segments covering cues 1..{last_no} (split 35+ min blocks if there is a clear phase/costume/location/plot turn; avoid generic filler):\n"
         "<start_no>-<end_no>|【分场标题·地点/装扮】<25-50字自包含简述：含人物、情绪/态度变化、具体玩法与标志性桥段或台词梗>\n"
+        "STRICT TIMELINE ISOLATION: each segment MUST describe ONLY characters and events occurring inside that cue range — "
+        "NEVER extrapolate a late-appearing character backwards into earlier scenes, and NEVER copy-paste identical phrases across segments.\n"
         "No markdown fences, no extra prose."
     )
 
@@ -1379,13 +1408,38 @@ def _load_target_cues(
     return [], 0
 
 
-def _build_movie_context(target: TranslationTarget, *, minimal: bool = False) -> str:
+def _strip_injected_summary_from_plot(plot: str) -> str:
+    """Remove any previously injected `--- 字幕分场摘要 ---` block from NFO <plot> before feeding as anchor."""
+    raw = (plot or "").strip()
+    if not raw:
+        return ""
+    if NFO_SUMMARY_BEGIN_MARKER in raw:
+        raw = re.sub(
+            rf"\s*{re.escape(NFO_SUMMARY_BEGIN_MARKER)}.*?{re.escape(NFO_SUMMARY_END_MARKER)}\s*",
+            "\n",
+            raw,
+            flags=re.S,
+        ).strip()
+    return raw
+
+
+def _build_movie_context(
+    target: TranslationTarget,
+    *,
+    minimal: bool = False,
+    include_nfo_plot: bool = False,
+) -> str:
     parts: list[str] = [f"Movie code: {target.video_stem}"]
     if target.nfo_path is not None and target.nfo_path.is_file():
         meta = extract_metadata_from_nfo(target.nfo_path)
         if meta.actresses:
             parts.append(f"Adult performers (consenting adult cast): {', '.join(meta.actresses)}")
-        # Do NOT inject raw NFO <title>/<plot>/<tag> promotional copy into LLM prompts.
+        if include_nfo_plot and not minimal:
+            if meta.movie_title:
+                parts.append(f"Official title (background anchor): {meta.movie_title}")
+            clean_plot = _strip_injected_summary_from_plot(meta.movie_plot or "")
+            if clean_plot:
+                parts.append(f"Official synopsis (background anchor; verify against dialogue): {clean_plot[:400]}")
 
     if not minimal and target.story_card_path is not None and target.story_card_path.is_file():
         try:
@@ -2652,6 +2706,12 @@ def translate_movie_with_gemini(
             else ""
         )
         full_transcript = _format_translated_transcript(cues, zh_map)
+        summary_ctx_block = (
+            _build_movie_context(target, minimal=False, include_nfo_plot=True)
+            if is_grok_model(eff_summary_model)
+            else ctx_block
+        )
+        ds_summary_ctx_block = _build_movie_context(target, minimal=False, include_nfo_plot=True)
         summary_tiers_tried: list[str] = []
         last_summary_err = ""
 
@@ -2698,10 +2758,10 @@ def translate_movie_with_gemini(
             cached_tag = "s1_cache"
         else:
             s1_prompt = (
-                f"=== MOVIE CONTEXT ===\n{ctx_block}\n\n"
+                f"=== MOVIE CONTEXT ===\n{summary_ctx_block}\n\n"
                 f"{skeleton_block}"
                 "Write a compact RAG-ready Simplified Chinese summary strictly grounded in the COMPLETE translated dialogue below "
-                "(use MOVIE CONTEXT only for official performer names/movie code; never invent acts absent from dialogue; "
+                "(use MOVIE CONTEXT for official performer names/movie code and overall premise anchor; never invent acts absent from dialogue; "
                 "keep actress/actor names strictly consistent with MOVIE CONTEXT rather than ad-hoc Chinese transliterations). "
                 "Output ONLY the `===SUMMARY===` block:\n"
                 "===SUMMARY===\n"
@@ -2893,7 +2953,7 @@ def translate_movie_with_gemini(
                     ds_summary = generate_summary_with_deepseek(
                         cues,
                         zh_map,
-                        context_block=ctx_block,
+                        context_block=ds_summary_ctx_block,
                         api_key=ds_key,
                         post_fn=deepseek_post_fn,
                     )

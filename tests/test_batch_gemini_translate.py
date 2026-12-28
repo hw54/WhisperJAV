@@ -919,3 +919,73 @@ def test_grok_ssl_unexpected_eof_rides_through_extended_backoff():
     assert txt == "1|成功扛过闪断"
     assert attempts["n"] == 5
     assert sleeps == [5.0, 10.0, 20.0, 40.0]
+
+
+def test_summary_quality_gate_and_nfo_anchor_stripping(tmp_path):
+    from whisperjav.batch.gemini_translate import (
+        NFO_SUMMARY_BEGIN_MARKER,
+        NFO_SUMMARY_END_MARKER,
+        TranslationTarget,
+        _build_movie_context,
+        _is_valid_summary,
+    )
+
+    # 1. Valid diverse timeline passes
+    good = (
+        "【剧情总览】\n新婚甜宠日常。\n\n【分场时间轴】\n"
+        "00:00:14–00:02:29  【回家迎接】妻子迎接丈夫回家并准备晚餐咖喱。\n"
+        "00:13:33–00:34:05  【浴室共浴】两人在浴室互相清洗并亲密互动。\n"
+        "01:17:11–01:29:14  【装修上门】丈夫外出后工务店员工上门看装修。\n"
+    )
+    assert _is_valid_summary(good) is True
+
+    # 2. MILD-713 style template-repetition hallucination (same 8-char phrase >= 4 times) rejected
+    rep_bad = (
+        "【剧情总览】\n幻觉总览。\n\n【分场时间轴】\n"
+        "00:00:14–00:02:29  【客厅】丈夫射精后妻子继续侍奉承包商。\n"
+        "00:13:33–00:34:05  【浴室】丈夫射精后妻子继续侍奉承包商。\n"
+        "00:36:27–00:41:16  【卧室】丈夫射精后妻子继续侍奉承包商。\n"
+        "00:42:48–00:49:45  【卧室】丈夫射精后妻子继续侍奉承包商。\n"
+    )
+    assert _is_valid_summary(rep_bad) is False
+
+    # 3. Raw pipe leak (`|`) in timeline rejected
+    pipe_bad = (
+        "【剧情总览】\n总览。\n\n【分场时间轴】\n"
+        "00:01:00–00:05:00  【开场】卧室沙发裸体|异常格式。\n"
+        "00:10:00–00:15:00  【中段】卧室沙发裸体|异常格式。\n"
+        "00:20:00–00:25:00  【尾段】正常结束。\n"
+    )
+    assert _is_valid_summary(pipe_bad) is False
+
+    # 4. Duplicate start timestamps >= 3 times rejected
+    ts_bad = (
+        "【剧情总览】\n总览。\n\n【分场时间轴】\n"
+        "01:30:54–01:32:00  【场1】第一段内容。\n"
+        "01:30:54–01:35:00  【场2】第二段内容。\n"
+        "01:30:54–01:40:00  【场3】第三段内容。\n"
+    )
+    assert _is_valid_summary(ts_bad) is False
+
+    # 5. _build_movie_context(include_nfo_plot=True) includes official plot & strips old injected summary
+    nfo = tmp_path / "MILD-713.nfo"
+    nfo.write_text(
+        f"<?xml version='1.0' encoding='utf-8'?><movie>"
+        f"<title>MILD-713 麻倉憂が奥さんになってあげる</title>"
+        f"<plot>新婚生活体验！\n\n{NFO_SUMMARY_BEGIN_MARKER}\n旧承包商幻觉\n{NFO_SUMMARY_END_MARKER}</plot>"
+        f"<actor><name>麻倉憂</name></actor></movie>",
+        encoding="utf-8",
+    )
+    tgt = TranslationTarget(
+        video_stem="MILD-713",
+        source_kind="dual_asr",
+        dual_asr_path=None,
+        ja_srt_path=None,
+        nfo_path=nfo,
+        output_zh_srt=tmp_path / "MILD-713.ja.pass1.chinese.srt",
+    )
+    ctx_no_plot = _build_movie_context(tgt, include_nfo_plot=False)
+    assert "新婚生活体验" not in ctx_no_plot
+    ctx_with_plot = _build_movie_context(tgt, include_nfo_plot=True)
+    assert "新婚生活体验" in ctx_with_plot
+    assert "旧承包商幻觉" not in ctx_with_plot
