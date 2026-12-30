@@ -176,7 +176,7 @@ _SAFETY_BLOCK_RE = re.compile(
     r"content\s+safety|sensitive\s+words|safety\s+filter|blocked\s+by.*filter|violate\s+goo|"
     r"prohibited_content|prompt_blocked|blockreason|finishreason[\s:\"']+safety|sexual(?:ly)?\s+explicit|"
     r"permission-denied|can'?t\s+help\s+with\s+that|"
-    r"内容合规|合规策略|已被拦截",
+    r"内容合规|合规策略|已被拦截|内容安全|安全策略|request_filtered|request_rejected|rejected\s+by\s+policy",
     re.IGNORECASE,
 )
 _SAFETY_FINISH_REASONS = frozenset({"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"})

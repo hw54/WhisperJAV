@@ -989,3 +989,34 @@ def test_summary_quality_gate_and_nfo_anchor_stripping(tmp_path):
     ctx_with_plot = _build_movie_context(tgt, include_nfo_plot=True)
     assert "新婚生活体验" in ctx_with_plot
     assert "旧承包商幻觉" not in ctx_with_plot
+
+
+def test_grok_http400_content_safety_policy_raises_safety_blocked():
+    """HTTP 400 with Chinese '内容安全策略拒绝' or 'request_filtered' must trigger GeminiSafetyBlockedError."""
+    import io
+    import urllib.error
+    from whisperjav.batch.gemini_translate import GeminiSafetyBlockedError, call_grok_chat_completions
+
+    for body_text in (
+        '{"error":{"message":"提示词被内容安全策略拒绝，请修改后再试。","type":"upstream_error"}}',
+        '{"error":{"message":"Request rejected by policy (code: request_filtered)","code":"request_rejected"}}',
+    ):
+        def _fake_stream(url, payload, *, api_key, timeout, _body=body_text):
+            raise urllib.error.HTTPError(
+                url=url,
+                code=400,
+                msg="Bad Request",
+                hdrs=None,
+                fp=io.BytesIO(_body.encode("utf-8")),
+            )
+
+        with pytest.raises(GeminiSafetyBlockedError):
+            call_grok_chat_completions(
+                chat_url="https://api.mnapi.com/v1/chat/completions",
+                api_key="test-key",
+                model="grok-4.5",
+                system_text="sys",
+                contents=[{"role": "user", "parts": [{"text": "hello"}]}],
+                stream_fn=_fake_stream,
+                sleep_fn=lambda _: None,
+            )
